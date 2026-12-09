@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, List
 
 import torch
 import torch.nn.functional as F
-from freetoken.layers import BaseOP, LayerNorm, LinearReplicated, OPList
+from freetoken.layers import BaseOP, LayerNorm, LinearReplicated, OPList, iter_ops
 from freetoken.models.weight_stream import BlockWeightStreamer
 
 if TYPE_CHECKING:
@@ -70,6 +70,11 @@ class Inkling2VisionModel(BaseOP):
         self.merger_out = LinearReplicated(vc.projection_hidden_dim, vc.text_hidden_size, has_bias=False)
         self._inv_freq: torch.Tensor | None = None
         self._streamer: BlockWeightStreamer | None = None
+        # the encoder reads its patch embedding's dtype and streams its blocks as stored, so next-speed's
+        # online fp8 leaves its linears in bf16 (as --online-quant df11 leaves vision encoders)
+        for op in iter_ops(self):
+            if isinstance(op, LinearReplicated):
+                op.keeps_bf16_weight = True
 
     def place_weights(self, mode: str) -> None:
         """gpu: every tensor resident; host: block tensors in pinned banks streamed two blocks at a time."""
