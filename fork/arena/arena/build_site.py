@@ -29,6 +29,8 @@ def _mean(xs):
 def _aggregate_runs(runs: dict, tasks) -> list[dict]:
     """One record per (model, task) over its runs: the cell shows solved k/n and the mean score; "runs" keeps each run."""
     fp = {t.id: t.fingerprint for t in tasks}
+    # images shown for viewing are never graded: a run whose SVG did not render must not turn the cell into "0/n"
+    view = {t.id for t in tasks if t.check_type == "svg_view"}
     out = []
     for (model, task), by_run in runs.items():
         recs = [by_run[k] for k in sorted(by_run)]
@@ -39,7 +41,7 @@ def _aggregate_runs(runs: dict, tasks) -> list[dict]:
                "time": max(r.get("time", "") for r in use), "status": "ok" if ok else use[-1].get("status"),
                "reason": None if ok else use[-1].get("reason"), "runs": use}
         if ok:
-            graded = [r for r in ok if r.get("passed") is not None]
+            graded = [] if task in view else [r for r in ok if r.get("passed") is not None]
             agg.update(
                 n=len(use), solved_runs=sum(1 for r in graded if r["passed"]),
                 passed=None if not graded else all(r["passed"] for r in graded) and len(graded) == len(use),
