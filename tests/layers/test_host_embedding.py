@@ -10,10 +10,10 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUD
 
 def _tp(monkeypatch, rank: int, size: int):
     import freetoken.layers.embedding as emb_mod
-    from freetoken.distributed import DistributedInfo
+    from freetoken.distributed import ParallelGroup, ParallelState
 
-    tp_info = DistributedInfo(rank=rank, size=size)
-    monkeypatch.setattr(emb_mod, "get_tp_info", lambda: tp_info)
+    state = ParallelState(tp=ParallelGroup(rank=rank, size=size))
+    monkeypatch.setattr(emb_mod, "get_parallel", lambda: state)
 
 
 def _embedding(vocab, dim, dtype, *, embed_scale=None):
