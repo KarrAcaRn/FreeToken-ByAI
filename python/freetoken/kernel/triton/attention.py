@@ -248,8 +248,9 @@ def _paged_attention_kernel(
             slots = tl.load(indices_ptr + kv_start + offs_n, mask=offs_n < kv_len, other=0).to(KV_OFFSET_DTYPE)
             if KV_FMT == "nvfp4":
                 k = kv_tile_nvfp4(
-                    k_ptr + slots[:, None] * stride_ks + kv_head * stride_kh, offs_d[None, :],
-                    (offs_n[:, None] < kv_len) & mask_d[None, :], D, False,
+                    k_ptr + slots[:, None] * stride_ks + kv_head * stride_kh,
+                    k_scale_ptr + slots[:, None] * stride_kss + kv_head * (D // 16), offs_d[None, :],
+                    (offs_n[:, None] < kv_len) & mask_d[None, :],
                 ).to(tl.float32)
             else:
                 k = kv_tile(
@@ -272,8 +273,9 @@ def _paged_attention_kernel(
 
             if KV_FMT == "nvfp4":
                 v = kv_tile_nvfp4(
-                    v_ptr + slots[:, None] * stride_vs + kv_head * stride_vh, offs_d[None, :],
-                    (offs_n[:, None] < kv_len) & mask_d[None, :], D, False,
+                    v_ptr + slots[:, None] * stride_vs + kv_head * stride_vh,
+                    v_scale_ptr + slots[:, None] * stride_vss + kv_head * (D // 16), offs_d[None, :],
+                    (offs_n[:, None] < kv_len) & mask_d[None, :],
                 ).to(tl.float32)
             else:
                 v = kv_tile(
@@ -436,8 +438,9 @@ def _decode_grouped_stage1_kernel(
                 k = kv_tile_rows(k_ptr, slots, kv_head, stride_ks, stride_kh, mask_n,
                                  D, BLOCK_D, True)
             elif KV_FMT == "nvfp4":
-                k = kv_tile_nvfp4(k_ptr + slots[None, :] * stride_ks + kv_head * stride_kh, offs_d[:, None],
-                                  mask_n[None, :] & mask_d[:, None], D, False)
+                k = kv_tile_nvfp4(k_ptr + slots[None, :] * stride_ks + kv_head * stride_kh,
+                                  k_scale_ptr + slots[None, :] * stride_kss + kv_head * (D // 16), offs_d[:, None],
+                                  mask_n[None, :] & mask_d[:, None])
             elif F16_KV:
                 k = _kv_tile_gfx11_f16(k_ptr + slots[None, :] * stride_ks + k_base_offsets, mask_n[None, :] & mask_d[:, None])
             else:
@@ -456,8 +459,9 @@ def _decode_grouped_stage1_kernel(
                 v = kv_tile_rows(v_ptr, slots, kv_head, stride_vs, stride_vh, mask_n,
                                  DV, BLOCK_DV, False)
             elif KV_FMT == "nvfp4":
-                v = kv_tile_nvfp4(v_ptr + slots[:, None] * stride_vs + kv_head * stride_vh, offs_dv[None, :],
-                                  mask_n[:, None] & mask_dv[None, :], DV, False)
+                v = kv_tile_nvfp4(v_ptr + slots[:, None] * stride_vs + kv_head * stride_vh,
+                                  v_scale_ptr + slots[:, None] * stride_vss + kv_head * (DV // 16), offs_dv[None, :],
+                                  mask_n[:, None] & mask_dv[None, :])
             elif F16_KV:
                 v = _kv_tile_gfx11_f16(v_ptr + slots[:, None] * stride_vs + v_base_offsets, mask_n[:, None] & mask_dv[None, :])
             else:
@@ -886,8 +890,9 @@ def _extend_attention_kernel(
         if not skip_tile:
             slots = tl.load(kv_indices_ptr + kv_start + kv_offsets, mask=mask_n, other=0).to(KV_OFFSET_DTYPE)
             if KV_FMT == "nvfp4":
-                k = kv_tile_nvfp4(k_ptr + slots[None, :] * stride_ks + kv_head * stride_kh, offs_d[:, None],
-                                  mask_n[None, :] & mask_d[:, None], D, False)
+                k = kv_tile_nvfp4(k_ptr + slots[None, :] * stride_ks + kv_head * stride_kh,
+                                  k_scale_ptr + slots[None, :] * stride_kss + kv_head * (D // 16), offs_d[:, None],
+                                  mask_n[None, :] & mask_d[:, None])
             else:
                 k = kv_tile(
                     k_ptr
@@ -908,8 +913,9 @@ def _extend_attention_kernel(
             p = tl.exp(scores - m_new[:, None])
 
             if KV_FMT == "nvfp4":
-                v = kv_tile_nvfp4(v_ptr + slots[:, None] * stride_vs + kv_head * stride_vh, offs_dv[None, :],
-                                  mask_n[:, None] & mask_dv[None, :], D, False)
+                v = kv_tile_nvfp4(v_ptr + slots[:, None] * stride_vs + kv_head * stride_vh,
+                                  v_scale_ptr + slots[:, None] * stride_vss + kv_head * (D // 16), offs_dv[None, :],
+                                  mask_n[:, None] & mask_dv[None, :])
             else:
                 v = kv_tile(
                     v_ptr
@@ -953,7 +959,7 @@ def _extend_attend_tile(
     # scales first: loading them after the staged decode ran slower at head_dim 128
     scale_k = kv_row_scale(k_scales, scale_mask, KV_FMT)
     if KV_FMT == "nvfp4":
-        k = kv_tile_nvfp4(k_base + k_rows[None, :], offs_d[:, None], k_mask, D, True)
+        k = kv_tile_nvfp4(k_base + k_rows[None, :], k_scales[None, :], offs_d[:, None], k_mask, True)
     else:
         k = kv_tile_staged(k_base + k_rows[None, :] + offs_d[:, None], k_mask, KV_FMT)
     scores = tl.dot(q.to(k.dtype), k) * scale_k[None, :]
@@ -966,7 +972,7 @@ def _extend_attend_tile(
     p = tl.math.exp2(scores * qk_scale - m_new[:, None])
     scale_v = kv_row_scale(v_scales, scale_mask, KV_FMT)
     if KV_FMT == "nvfp4":
-        v = kv_tile_nvfp4(v_base + v_rows[:, None], offs_dv[None, :], v_mask, D, True)
+        v = kv_tile_nvfp4(v_base + v_rows[:, None], v_scales[:, None], offs_dv[None, :], v_mask, True)
     else:
         v = kv_tile_staged(v_base + v_rows[:, None] + offs_dv[None, :], v_mask, KV_FMT)
     acc = acc * alpha[:, None] + tl.dot((p * scale_v[None, :]).to(v.dtype), v)
@@ -1075,8 +1081,13 @@ def _extend_attention_split_kernel(
 
     kc_base = k_cache_ptr + kv_head * stride_kch
     vc_base = v_cache_ptr + kv_head * stride_vch
-    ks_base = k_scale_ptr + kv_head
-    vs_base = v_scale_ptr + kv_head
+    # a row-scale format keeps one scale per (slot, head), nvfp4 D // 16
+    if KV_FMT == "nvfp4":
+        ks_base = k_scale_ptr + kv_head * (D // 16)
+        vs_base = v_scale_ptr + kv_head * (D // 16)
+    else:
+        ks_base = k_scale_ptr + kv_head
+        vs_base = v_scale_ptr + kv_head
     prefix_end = tl.where(block_start < q_len, prefix_len, 0)
     lo, u0, u1 = _extend_tile_ranges(
         prefix_len + block_start, prefix_end // BLOCK_N * BLOCK_N, prefix_end, BLOCK_M, BLOCK_N, SLIDING_WINDOW

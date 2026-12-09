@@ -416,7 +416,7 @@ def _latent_values(pool, dv: int, layer_id: int = 0) -> torch.Tensor:
     if fmt.name == "nvfp4":
         from tests.kernels.test_kv_nvfp4 import _decode_latent
 
-        return _decode_latent(pool, dv, layer_id)
+        return _decode_latent(pool, layer_id)
     scale = pool.latent_scale(layer_id)
     return torch.cat([
         _dequantize(fmt.name, rows[:, :dv], scale[:, :1]),

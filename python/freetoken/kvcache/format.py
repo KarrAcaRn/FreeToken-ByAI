@@ -54,11 +54,13 @@ class KVFormat:
         return head_dim // self.scale_group
 
     def row_bytes(self, head_dim: int, compute_dtype: torch.dtype, segments: int = 1) -> int:
-        """Bytes of one K or V row split into ``segments`` separately scaled parts, its scales included."""
+        """Bytes of one K or V row split into ``segments`` separately scaled parts, its scales included; group scales
+        already cover every part."""
         elem_bytes = self.elem_dim(head_dim) * self.elem_tensor_dtype(compute_dtype).itemsize
         if self.scale_dtype is None:
             return elem_bytes
-        return elem_bytes + segments * self.scale_dim(head_dim) * self.scale_store_dtype.itemsize
+        scales = segments if self.scale_group == ROW else self.scale_dim(head_dim)
+        return elem_bytes + scales * self.scale_store_dtype.itemsize
 
 
 NONE = KVFormat("none", elem_dtype=None, elem_store_dtype=None)
@@ -98,8 +100,13 @@ KV_FORMATS: dict[str, KVFormat] = {
 ROW_SCALE_FORMATS = frozenset({NONE.name, FP8_PER_TOKEN_HEAD.name, INT8_PER_TOKEN_HEAD.name})
 # the QSA pool and attend kernel also read the per-16-channel fp4 format
 QSA_KV_FORMATS = ROW_SCALE_FORMATS | {FP4_E4M3_B16.name}
-# ... and the pools whose kv_rows.py readers decode its packed rows too
+# ... as do the paged, hybrid-SWA and MLA pools with the triton and dsa readers (kv_tile_nvfp4)
 PACKED_ROW_SCALE_FORMATS = QSA_KV_FORMATS
+
+
+def latent_scale_cols(fmt: KVFormat, latent_dim: int) -> int:
+    """Scales per MLA latent row: one each for ckv and kpe with a per-row format, else the format's own groups."""
+    return 2 if fmt.scale_group == ROW else fmt.scale_dim(latent_dim)
 
 
 # older --kv-cache-dtype spellings, kept for existing launch scripts

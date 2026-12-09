@@ -28,7 +28,7 @@ def test_nvfp4_pool_factory_preserves_glm5_hybrid_geometry():
     import torch
     from freetoken.kvcache import create_kvcache_pool
     from freetoken.kvcache.dsa_pool import KpoolDSAKVCache
-    from freetoken.kvcache.format import NVFP4
+    from freetoken.kvcache.format import FP4_E4M3_B16 as NVFP4
 
     cfg = parse_config(_hf_config())
     pool = create_kvcache_pool(
@@ -40,7 +40,7 @@ def test_nvfp4_pool_factory_preserves_glm5_hybrid_geometry():
     assert pool.num_layers == len(_DSA_IDS)
     for layer in _DSA_IDS:
         assert pool.latent_rows(layer).shape == (128, NVFP4.elem_dim(spec.head_dim))
-        assert pool.latent_scale(layer).shape == (128, 2)
+        assert pool.latent_scale(layer).shape == (128, NVFP4.scale_dim(spec.head_dim))
     with pytest.raises(KeyError):
         pool.latent_rows(_KDA_IDS[0])
     assert pool.index_k_cache(0).dtype == torch.bfloat16

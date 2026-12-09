@@ -475,12 +475,15 @@ Head dimensions must be divisible by 16, and it needs `--dtype bfloat16` and
 It works on the plain paged, hybrid-SWA (and the full-attention part of
 hybrid-linear models), QSA sparse and MLA/DSA pools, read by the `triton`,
 `qsa_sparse` and `dsa` backends; `auto` picks one of these. MiniMax-M3's
-block-sparse pool and DeepSeek-V4 / V4.1 refuse it at startup. On MLA/DSA only
-the latent rows are quantized; indexer keys, kpool tails and recurrent states
-keep their precision.
+block-sparse pool, Inkling 2's own attention kernels and DeepSeek-V4 / V4.1
+refuse it at startup. On MLA/DSA only the latent rows are quantized (a 512 + 64
+latent row takes 324 bytes instead of 1152); indexer keys, kpool tails and
+recurrent states keep their precision.
 
 The block scales are computed per written row, so appending a token never
-rescales an existing prefix. K/V are restored inside attention; Q and the
+rescales an existing prefix. A block scale is `amax / 6` rounded to E4M3 and
+held in [2^-9, 448]: a 16-channel group whose largest magnitude is below about
+0.012 keeps fewer distinct values, one above 2688 saturates. K/V are restored inside attention; Q and the
 attention arithmetic keep the compute precision. The MoE weight option
 `--nvfp4-backend` is independent.
 

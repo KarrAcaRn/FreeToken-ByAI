@@ -23,7 +23,7 @@ from typing import ClassVar
 import torch
 
 from .base import BaseKVCachePool
-from .format import NONE, PACKED_ROW_SCALE_FORMATS, KVFormat
+from .format import NONE, PACKED_ROW_SCALE_FORMATS, KVFormat, latent_scale_cols
 
 
 class MLAKVCache(BaseKVCachePool):
@@ -36,7 +36,7 @@ class MLAKVCache(BaseKVCachePool):
     MLA/DSA) while callers keep addressing by GLOBAL layer id -- the same remap
     contract as MHAKVCache; None keeps the identity mapping.
 
-    A quantized row keeps two scales: ckv and kpe have their own ranges.
+    A row in a per-row format keeps two scales, as ckv and kpe have their own ranges; nvfp4 keeps one per 16 channels.
     """
 
     kv_formats: ClassVar[frozenset[str]] = PACKED_ROW_SCALE_FORMATS
@@ -80,7 +80,7 @@ class MLAKVCache(BaseKVCachePool):
         self._scale_buffer = None
         if fmt.scale_dtype is not None:
             self._scale_buffer = torch.zeros(
-                (self._num_layers, num_pages * self._page_size, 2),
+                (self._num_layers, num_pages * self._page_size, latent_scale_cols(fmt, self._latent_dim)),
                 device=self._device,
                 dtype=fmt.scale_store_dtype,
             )
@@ -101,7 +101,7 @@ class MLAKVCache(BaseKVCachePool):
         return self._kv_buffer[0, self._local_layer(layer_id)].view(-1, self._kv_buffer.shape[-1])
 
     def latent_scale(self, layer_id: int) -> torch.Tensor | None:
-        """Row scales ``[num_pages * page_size, 2]`` (ckv, kpe), or None when rows are not quantized."""
+        """Row scales ``[num_pages * page_size, latent_scale_cols]`` (ckv, kpe; or nvfp4's groups), or None when rows are not quantized."""
         return None if self._scale_buffer is None else self._scale_buffer[self._local_layer(layer_id)]
 
     # -- writes -----------------------------------------------------------------

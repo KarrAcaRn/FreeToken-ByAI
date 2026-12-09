@@ -326,6 +326,7 @@ def kv_format_unsupported_reason(config, model_config, kv_format: KVFormat) -> s
     for spec in getattr(model_config, "kv_cache_group_specs", lambda: ())():  # duck-typed test configs omit it
         try:
             kv_format.elem_dim(spec.head_dim)
+            kv_format.scale_dim(spec.head_dim)
         except ValueError as e:
             return f"--kv-cache-dtype {kv_format.name}: {e}"
     return None

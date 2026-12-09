@@ -238,6 +238,8 @@ def parse_config(hf_config: Any) -> ModelConfig:
         rms_norm_eps=args.rms_norm_eps,
         rotary_config=rotary,
         hidden_act="softcap_swiglu",
+        # its attention and prologue kernels read no nvfp4, which the hybrid-SWA pool can store
+        kv_formats=frozenset({"none", "fp8_per_token_head", "int8_per_token_head"}),
         tie_word_embeddings=False,
         num_experts=args.num_experts,
         num_experts_per_tok=args.top_k,
