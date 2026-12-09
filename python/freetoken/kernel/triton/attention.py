@@ -846,10 +846,12 @@ def _verify_stage1_kernel(
             mask_n = offs_n < split_end
             slots = tl.load(indices_ptr + kv_start + offs_n, mask=mask_n, other=0).to(KV_OFFSET_DTYPE)
             if KV_FMT == "nvfp4":
-                k = kv_tile_nvfp4(k_ptr + slots[None, :] * stride_ks + kv_head * stride_kh, offs_d[:, None],
-                                  mask_n[None, :] & mask_d[:, None], D, False)
-                v = kv_tile_nvfp4(v_ptr + slots[:, None] * stride_vs + kv_head * stride_vh, offs_d[None, :],
-                                  mask_n[:, None] & mask_d[None, :], D, False)
+                k = kv_tile_nvfp4(k_ptr + slots[None, :] * stride_ks + kv_head * stride_kh,
+                                  k_scale_ptr + slots[None, :] * stride_kss + kv_head * (D // 16), offs_d[:, None],
+                                  mask_n[None, :] & mask_d[:, None])
+                v = kv_tile_nvfp4(v_ptr + slots[:, None] * stride_vs + kv_head * stride_vh,
+                                  v_scale_ptr + slots[:, None] * stride_vss + kv_head * (D // 16), offs_d[None, :],
+                                  mask_n[:, None] & mask_d[None, :])
             else:
                 k = kv_tile(k_ptr + slots[None, :] * stride_ks + kv_head * stride_kh + offs_d[:, None],
                             mask_n[None, :] & mask_d[:, None], KV_FMT)

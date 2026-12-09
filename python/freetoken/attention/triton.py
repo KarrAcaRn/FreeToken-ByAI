@@ -7,10 +7,10 @@ import torch
 from freetoken.core import Batch, get_global_ctx
 from freetoken.kernel.triton.attention import MAX_DECODE_ROWS, decode_kv_split_cap
 from freetoken.kvcache.format import (
+    FP4_E4M3_B16,
     FP8_PER_TOKEN_HEAD,
     INT8_PER_TOKEN_HEAD,
     PACKED_ROW_SCALE_FORMATS,
-    ROW_SCALE_FORMATS,
     KVFormat,
 )
 
@@ -78,7 +78,7 @@ class TritonMetadata(BaseAttnMetadata):
 # Prefill attention runs on FlashInfer's FA2 prefill, which reaches ~2.4x the triton extend
 # kernel on sm_89 at head_dim 256 (those tiles shrink to fit 99 KiB of shared memory). The
 # chunk's own K/V are bf16 as in the extend kernel; a cached prefix is gathered from the
-# pool (a per-row-scaled one dequantized to the compute dtype) ahead of them, and the causal
+# pool (a quantized one dequantized to the compute dtype) ahead of them, and the causal
 # mask aligns the queries to the end of the keys.
 _FI_PREFILL_MIN_Q = 256
 
@@ -93,11 +93,20 @@ def _fi_prefill_ok(q: torch.Tensor, kv_heads: int, max_q_len: int) -> bool:
     return backend.is_flashinfer_installed()
 
 
+_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+
+
 def _gather_prefix(cache: torch.Tensor, scale: torch.Tensor | None, slots: torch.Tensor,
                    kv_format: KVFormat, dtype: torch.dtype) -> torch.Tensor:
     rows = cache.index_select(0, slots)
     if not kv_format.quantized:
         return rows
+    if kv_format.name == FP4_E4M3_B16.name:
+        # code byte i holds channels 2i (low nibble) and 2i + 1; one e4m3 scale per 16 channels
+        codes = torch.stack((rows & 15, rows >> 4), dim=-1).flatten(-2).long()
+        lut = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=rows.device)
+        scales = scale.index_select(0, slots).reshape(*rows.shape[:2], -1).view(torch.float8_e4m3fn).float()
+        return (lut[codes] * scales.repeat_interleave(16, dim=-1)).to(dtype)
     if kv_format.name == FP8_PER_TOKEN_HEAD.name:
         values = rows.view(torch.float8_e4m3fn).float()
     else:
@@ -294,7 +303,7 @@ class TritonAttentionBackend(BaseAttnBackend):
         if (
             metadata.prefill_host is not None
             # the chunk's own K/V are bf16, so only a cached prefix needs a torch-side decode
-            and (fmt.name in ROW_SCALE_FORMATS or not any(metadata.prefill_host[1]))
+            and (fmt.name in PACKED_ROW_SCALE_FORMATS or not any(metadata.prefill_host[1]))
             and spec.sliding_window is None
             and spec.sinks is None
             and block_ends is None

@@ -1368,7 +1368,7 @@ def test_triton_backend_fresh_prefill_fast_path_matches_the_extend_kernel(monkey
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton attention needs CUDA")
-@pytest.mark.parametrize("fmt_name", ["none", *KV_QUANT_FORMATS])
+@pytest.mark.parametrize("fmt_name", ["none", *KV_QUANT_FORMATS, "nvfp4"])
 def test_triton_backend_prefixed_prefill_fast_path_matches_the_extend_kernel(monkeypatch, fmt_name):
     """A chunked prefill gathers its cached prefix (a quantized one dequantized) in front of its
     own K/V for FlashInfer; it must match the triton extend kernel that reads the pool directly."""
@@ -1385,6 +1385,16 @@ def test_triton_backend_prefixed_prefill_fast_path_matches_the_extend_kernel(mon
     rows_v = torch.randn(slots, kv_heads, head_dim, device=device, dtype=torch.bfloat16)
     if fmt_name == "none":
         k_pool, v_pool, k_sc, v_sc = rows_k, rows_v, None, None
+    elif fmt_name == "nvfp4":
+        from freetoken.kernel.triton.kv_rows import store_kv_rows
+
+        fmt = KV_FORMATS[fmt_name]
+        k_pool = torch.zeros(slots, kv_heads, fmt.elem_dim(head_dim), device=device, dtype=fmt.elem_store_dtype)
+        v_pool = torch.zeros_like(k_pool)
+        k_sc = torch.zeros(slots, kv_heads, fmt.scale_dim(head_dim), device=device, dtype=fmt.scale_store_dtype)
+        v_sc = torch.zeros_like(k_sc)
+        store_kv_rows(fmt, rows_k.reshape(slots, -1), rows_v.reshape(slots, -1),
+                      torch.arange(slots, dtype=torch.int32, device=device), k_pool, v_pool, k_sc, v_sc)
     else:
         k_pool, v_pool, k_sc, v_sc = _quantized_pool(
             fmt_name, rows_k.reshape(slots, -1), rows_v.reshape(slots, -1),
@@ -1467,7 +1477,7 @@ def test_verify_paged_attention_matches_the_extend_kernel(fmt_name, q_len):
         elem_dim = fmt.elem_dim(head_dim)
         k_cache = torch.zeros(slots, kv_heads, elem_dim, device="cuda", dtype=fmt.elem_store_dtype)
         v_cache = torch.zeros_like(k_cache)
-        k_scale = torch.zeros(slots, kv_heads, 1, device="cuda", dtype=fmt.scale_store_dtype)
+        k_scale = torch.zeros(slots, kv_heads, fmt.scale_dim(head_dim), device="cuda", dtype=fmt.scale_store_dtype)
         v_scale = torch.zeros_like(k_scale)
         store_kv_rows(fmt, rows_k.reshape(slots, -1), rows_v.reshape(slots, -1),
                       torch.arange(slots, dtype=torch.int32, device="cuda"), k_cache, v_cache, k_scale, v_scale)
