@@ -206,3 +206,11 @@ path = "/mnt/cephfs_Buero/ki_modelle/huggingface/hub/models--thinkingmachines--I
 # 0.85: prefill activations sit outside the memory budget (0.9 OOMs at ~7k tokens); 82k KV from the expert cache
 flags = "--max-running-requests 1 --memory-ratio 0.85 --kv-reserve-tokens 82000"
 think_format = "inkling2"
+
+[inkling-2-mini-dspark]
+label = "Inkling 2 Mini (NVFP4 + DSpark)"
+group = "MoE (Offload)"
+path = "/mnt/cephfs_Buero/ki_modelle/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/*"
+# the checkpoint's own DSpark draft (mtp.safetensors, upstream #973); next-speed keeps the LM head bf16 for it
+flags = "--max-running-requests 1 --memory-ratio 0.85 --kv-reserve-tokens 82000 --speculative-algorithm dspark"
+think_format = "inkling2"
