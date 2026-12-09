@@ -214,3 +214,18 @@ path = "/mnt/cephfs_Buero/ki_modelle/huggingface/hub/models--thinkingmachines--I
 # the checkpoint's own DSpark draft (mtp.safetensors, upstream #973); next-speed keeps the LM head bf16 for it
 flags = "--max-running-requests 1 --memory-ratio 0.85 --kv-reserve-tokens 82000 --speculative-algorithm dspark"
 think_format = "inkling2"
+
+[qwen4-35b-a3b]
+label = "Qwen4 35B-A3B (NVFP4)"
+group = "MoE (Offload)"
+path = "/mnt/cephfs_Buero/ki_modelle/huggingface/hub/models--RadixArk--Qwen4-35B-A3B-NVFP4/snapshots/*"
+# upstream #981/#988 (2026-12-09 sync); offload picked automatically, ~149k context, ~150 tok/s; PLE table from disk
+# reasoning_effort: template default "high" (levels xhigh / high / low / off); echt sampling from generation_config
+flags = "--kv-cache-dtype fp8 --text-model-only"
+
+[qwen4-35b-a3b-dflash]
+label = "Qwen4 35B-A3B (NVFP4 + DFlash)"
+group = "MoE (Offload)"
+path = "/mnt/cephfs_Buero/ki_modelle/huggingface/hub/models--RadixArk--Qwen4-35B-A3B-NVFP4/snapshots/*"
+# incoai DFlash 2 draft (upstream #997): 290-625 tok/s, ~149k context, 1 request
+flags = "--kv-cache-dtype fp8 --text-model-only --speculative-algorithm dflash --speculative-draft-model-path /mnt/cephfs_Buero/ki_modelle/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe"
