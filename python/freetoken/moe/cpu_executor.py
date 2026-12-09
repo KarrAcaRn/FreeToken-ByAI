@@ -65,7 +65,7 @@ _ACT_IDS = {
     "gpt_oss_swiglu": 3,
     "swigluoai": 3,
     "swiglu_clamp": 4,
-    "swiglu_softcap": 5,
+    "softcap_swiglu": 5,
 }
 
 
@@ -84,6 +84,17 @@ def compiled_extension_supports(activation: str) -> bool:
     except ImportError:
         return False
     return _ACT_IDS[activation] <= getattr(_cpu_moe, "max_generic_act_id", lambda: 2)()
+
+
+def leave_cores_to_pool(pool_cores) -> None:
+    """For a rank whose NUMA node's CPU expert pool runs in another rank: cap this process's torch intra-op threads at
+    the cores no pool runs on, less one, as the pool's owner caps its own (CpuMoeExecutor)."""
+    busy = set(pool_cores)
+    spare = len([c for c in physical_core_cpus() if c not in busy]) - 1
+    clamp = max(1, min(torch.get_num_threads(), spare))
+    if clamp < torch.get_num_threads():
+        logger.info(f"torch intra-op threads: {torch.get_num_threads()} -> {clamp} (cores reserved for the node's CPU MoE pool)")
+        torch.set_num_threads(clamp)
 
 
 def physical_core_cpus() -> list[int]:
@@ -113,6 +124,61 @@ def physical_core_cpus() -> list[int]:
     return reps or allowed or [0]
 
 
+# CPUs of a cgroup quota left beside the pool for the server's other threads. Measured on an EPYC 7B13 (quota 61.44)
+# and an EPYC 9755 (46.08): hybrid decode was throttled with 2.08 CPUs left, and not with 2.44 or 3.08.
+_QUOTA_SPARE = 3
+_PROC_CGROUP = "/proc/self/cgroup"
+_CGROUP_ROOT = "/sys/fs/cgroup"  # v2: <cgroup>/cpu.max; v1: cpu/cpu.cfs_quota_us (-1 without a quota), cpu.cfs_period_us
+
+
+def _cgroup_v2_dirs(proc_cgroup: str) -> list[str]:
+    """Paths under the cgroup v2 mount for a /proc/self/cgroup text: the process's cgroup, then each parent up to the root ("")."""
+    for line in proc_cgroup.splitlines():
+        if line.startswith("0::"):
+            parts = [p for p in line[3:].split("/") if p]
+            if ".." in parts:  # the cgroup is outside this cgroup namespace, so only the mount root can be read
+                break
+            return ["/".join(parts[:i]) for i in range(len(parts), -1, -1)]
+    return [""]
+
+
+def cgroup_cpu_quota() -> float | None:
+    """CPUs of run time per scheduler period: the smallest quota of this process's cgroup and its parents, or None without one."""
+    try:
+        with open(_PROC_CGROUP) as f:
+            dirs = _cgroup_v2_dirs(f.read())
+    except OSError:
+        dirs = [""]
+    quotas: list[float] = []
+    is_v2 = False
+    for d in dirs:
+        # A level without the file (the real root, a path the mount does not show) sets no quota: the others decide.
+        try:
+            with open(os.path.join(_CGROUP_ROOT, d, "cpu.max")) as f:
+                quota, period = f.read().split()  # "<quota> <period>", or "max <period>"
+            if quota != "max":
+                quotas.append(int(quota) / int(period))
+            is_v2 = True
+        except (OSError, ValueError, ZeroDivisionError):
+            continue
+    if is_v2:
+        return min(quotas, default=None)
+    try:
+        with open(f"{_CGROUP_ROOT}/cpu/cpu.cfs_quota_us") as f:
+            quota = int(f.read())
+        with open(f"{_CGROUP_ROOT}/cpu/cpu.cfs_period_us") as f:
+            period = int(f.read())
+    except (OSError, ValueError):
+        return None
+    return quota / period if quota > 0 and period > 0 else None
+
+
+def quota_cpus(cpus: int) -> int:
+    """``cpus`` capped at the whole CPUs of the cgroup CPU quota, and at least 1."""
+    quota = cgroup_cpu_quota()
+    return cpus if quota is None else max(1, min(cpus, int(quota)))
+
+
 def _spin_wait_ok(core_ids: list[int], coord_core: int) -> bool:
     """Spin only if each pool thread owns a distinct CPU and two CPUs stay free for the main and CUDA callback threads."""
     if not _SPIN_WAIT or not hasattr(os, "sched_getaffinity"):
@@ -129,7 +195,8 @@ def resolve_threads_and_affinity(requested: int) -> tuple[int, list[int]]:
 
     ``requested == 0`` -> one thread per physical core, pinned to it (best for the
     bandwidth-bound GEMV: SMT siblings only contend for a core's load ports and the
-    spin-barrier degrades badly when oversubscribed). An explicit count is honored,
+    spin-barrier degrades badly when oversubscribed), and no more threads than the
+    cgroup CPU quota leaves room for. An explicit count is honored,
     spreading first across physical cores, then across the remaining logical CPUs
     (so distinct hardware threads are used before any core is doubled up).
     """
@@ -146,6 +213,16 @@ def resolve_threads_and_affinity(requested: int) -> tuple[int, list[int]]:
             order = [0]
         core_ids = [order[i % len(order)] for i in range(n)]
         return n, core_ids
+    # The pool spins, so one larger than the quota can be throttled in most scheduler periods. The main and CUDA callback
+    # threads (the two _spin_wait_ok keeps cores for) and the rest of the server need about two and a half CPUs of it.
+    quota = cgroup_cpu_quota()
+    fit = len(reps) if quota is None else max(1, int(quota) - _QUOTA_SPARE)
+    if fit < len(reps):
+        logger.info_rank0(
+            f"CPU MoE pool: {fit} of {len(reps)} physical cores, to fit the cgroup CPU quota of "
+            f"{quota:.2f} CPUs (--moe-cpu-threads sets the count)"
+        )
+        reps = reps[:fit]
     return len(reps), list(reps)
 
 
@@ -193,7 +270,10 @@ class CpuMoeExecutor:
         swiglu_alpha: float = 1.702,
         swiglu_limit: float | None = None,
         layer_formats: list[tuple[str, dict[str, int]]] | None = None,
+        core_ids: list[int] | None = None,
     ) -> None:
+        """``core_ids`` pins the pool to exactly these CPUs (a placement's CPU pool, one coordinator
+        among them); otherwise ``num_threads`` (0 = one per physical core) picks them."""
         from freetoken.kernel import _cpu_moe
         from freetoken.moe.legacy_format import canonical_role
 
@@ -225,8 +305,8 @@ class CpuMoeExecutor:
         if apply_router_weight_on_input and (output_only := {"mxfp4_triton", "ds_fp4"} & set(names)):
             raise NotImplementedError(f"CPU MoE backend: {sorted(output_only)} experts apply the router weight on the output only")
         # these kernels fuse their own activation and never read the act id
-        if activation == "swiglu_softcap" and (fixed := {"mxfp4_triton", "ds_fp4"} & set(names)):
-            raise NotImplementedError(f"CPU MoE backend: {sorted(fixed)} experts have no swiglu_softcap epilogue")
+        if activation == "softcap_swiglu" and (fixed := {"mxfp4_triton", "ds_fp4"} & set(names)):
+            raise NotImplementedError(f"CPU MoE backend: {sorted(fixed)} experts have no softcap_swiglu epilogue")
         # ABI probe: a stale prebuilt _cpu_moe.so accepts newer act ids without
         # error and silently computes the wrong activation in the generic
         # epilogue -- fail loudly with the rebuild instruction instead. (mxfp4
@@ -299,11 +379,19 @@ class CpuMoeExecutor:
         # ROCm 7.14 returns wrong results when it replays host-function nodes, so there only the doorbell is graph-safe.
         self._graph_capture_safe = self._flag_sync or _cpu_moe.host_func_capture_safe()
 
-        nthreads, core_ids = resolve_threads_and_affinity(num_threads)
+        core_ids_given = bool(core_ids)
+        auto = not num_threads or core_ids_given
+        nthreads, core_ids = (len(core_ids), list(core_ids)) if core_ids else resolve_threads_and_affinity(num_threads)
         coord_core = -1
-        if num_threads == 0:
+        if auto and not core_ids_given:
             core_ids, coord_core = auto_pool_cores(core_ids, self._flag_sync)
             nthreads = len(core_ids)
+        elif self._flag_sync and auto and nthreads > 2:
+            # A placement's pool: give the coordinator its last core instead of
+            # oversubscribing (workers drop from N to N-1).
+            coord_core = core_ids[-1]
+            nthreads -= 1
+            core_ids = core_ids[:-1]
         self._coord_core = coord_core
         alloc_io = (
             (lambda *shape, dtype: torch.empty(*shape, dtype=dtype))
@@ -342,7 +430,7 @@ class CpuMoeExecutor:
         self.spin_wait = _spin_wait_ok(core_ids, coord_core)
         self._ext.set_spin_wait(self.spin_wait)
 
-        spare = len(physical_core_cpus()) - nthreads - (1 if coord_core >= 0 else 0) - 1
+        spare = quota_cpus(len(physical_core_cpus())) - nthreads - (1 if coord_core >= 0 else 0) - 1
         clamp = max(1, min(torch.get_num_threads(), spare))
         if clamp < torch.get_num_threads():
             logger.info_rank0(
@@ -524,6 +612,22 @@ class CpuMoeExecutor:
         options = dict(gu_scale_stride=int(gus[rep].stride(1)), dn_scale_stride=int(dns[rep].stride(1)))
         return banks, options, (H, I)
 
+    def _resolve_mxfp8_banks(self, banks: dict, rep: int = 0) -> tuple[dict, dict, tuple[int, int]]:
+        """MXFP8 schema: row-major e4m3 + one e8m0 code per 32 elements of a row."""
+        gu, gus = banks["gate_up"], banks["gate_up_scale"]
+        dn, dns = banks["down"], banks["down_scale"]
+        assert gu[rep].dtype == torch.float8_e4m3fn and dn[rep].dtype == torch.float8_e4m3fn, (gu[rep].dtype, dn[rep].dtype)
+        assert gus[rep].element_size() == 1 and dns[rep].element_size() == 1, "block scales must be 1 byte"
+        I = int(gu[rep].shape[1] // 2)
+        H = int(gu[rep].shape[2])
+        assert gu[rep].shape[1] == 2 * I
+        assert H % 32 == 0 and I % 32 == 0, (H, I)
+        assert tuple(dn[rep].shape[1:]) == (H, I), (dn[rep].shape, H, I)
+        assert tuple(gus[rep].shape[1:]) == (2 * I, H // 32), (gus[rep].shape, I, H)
+        assert tuple(dns[rep].shape[1:]) == (H, I // 32), (dns[rep].shape, H, I)
+        banks = self._tables(gate_up=gu, down=dn, gate_up_scale=gus, down_scale=dns)
+        return banks, {}, (H, I)
+
     def _resolve_banks(self, banks: dict, fmt: str, rep: int = 0, opts: dict | None = None) -> tuple[dict, dict, tuple[int, int]]:
         """Return (banks, options, (H, I)) for the C++ ctor: banks maps each canonical role
         the format reads to its per-layer table's address, options holds its integer settings.
@@ -558,6 +662,9 @@ class CpuMoeExecutor:
 
         if fmt == "fp8_block":
             return self._resolve_fp8_block_banks(banks, rep)
+
+        if fmt == "mxfp8":
+            return self._resolve_mxfp8_banks(banks, rep)
 
         # nvfp4: packed e2m1 (2/byte) + fp8-e4m3 per-16 block scales + fp32 row globals.
         gup, gus, gug = banks["gate_up"], banks["gate_up_scale"], banks["gate_up_global"]

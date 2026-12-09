@@ -152,6 +152,7 @@ class PrefillAdder:
         last_track_seqlen: int | None = None,
         host_tracks: list | None = None,
         swa_evicted_seqlen: int = 0,
+        state_live: tuple = (),
     ) -> Req | None:
         remain_len = pending_req.input_len - cached_len
         chunk_size = min(self.token_budget, remain_len)
@@ -259,6 +260,7 @@ class PrefillAdder:
         elif self.cache_manager.mamba_host_enabled:
             req.mamba_host_tracks = []
         req.swa_evicted_seqlen = swa_evicted_seqlen  # carry the extend-free watermark across chunks
+        req.state_live = state_live  # and the window-state rows the next chunk reads
         return req
 
     def try_add_one(self, pending_req: PendingReq) -> Req | None:
@@ -278,6 +280,7 @@ class PrefillAdder:
                 last_track_seqlen=chunked_req.mamba_last_track_seqlen,
                 host_tracks=chunked_req.mamba_host_tracks,
                 swa_evicted_seqlen=chunked_req.swa_evicted_seqlen,  # extend-free watermark so far
+                state_live=chunked_req.state_live,
             )
 
         if resource := self._try_allocate_one(pending_req):

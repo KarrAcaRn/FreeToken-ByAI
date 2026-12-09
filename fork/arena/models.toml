@@ -202,7 +202,7 @@ reasoning_effort = "medium"
 label = "Inkling 2 Mini (NVFP4)"
 group = "MoE (Offload)"
 path = "/mnt/cephfs_Buero/ki_modelle/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/*"
-# upstream #942 (2026-11-21); 3 passes over layers 6-17 per token, no prefix cache (naive), KV only bf16.
+# runs on upstream's Inkling 2 (#957, since the 2026-12-09 sync; earlier arena results come from the #942 adoption)
 # 0.85: prefill activations sit outside the memory budget (0.9 OOMs at ~7k tokens); 82k KV from the expert cache
 flags = "--max-running-requests 1 --memory-ratio 0.85 --kv-reserve-tokens 82000"
 think_format = "inkling2"

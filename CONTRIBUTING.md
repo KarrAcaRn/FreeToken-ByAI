@@ -36,7 +36,7 @@ If you want to implement something on the [Roadmap](https://github.com/FlashML-o
 - One change per PR. Unrelated fixes go in separate PRs.
 - Link the issue it addresses. Features that are not on the Roadmap should start as an issue, not a PR.
 - State what you tested on: GPU, CPU, driver, the checkpoint's Hugging Face / ModelScope ID, and the exact command.
-- For performance changes, include A/B end-to-end results: the same model, prompt and settings on `main` and on your branch, with tokens/s (and TTFT if prefill is affected) for both, and the commands used.
+- For performance changes, include A/B end-to-end results from [`ft bench serve`](docs/cli.md#ft-bench-serve): the same model, launch flags and bench command on `main` and on your branch, with prefill and decode tokens/s for both, and the commands used.
 - For bug fixes, show that the failing command or request from the issue now works. New tests, for fixes and features alike, must meet [What earns a place here](tests/README.md#what-earns-a-place-here) in the tests README.
 
 ## Development setup
@@ -46,7 +46,7 @@ git clone https://github.com/FlashML-org/FreeToken.git && cd FreeToken
 uv pip install -e ".[accel]"
 ```
 
-See [docs/install.md](docs/install.md) for requirements. CUDA kernels are JIT-compiled on first use and need a CUDA 13 toolkit with `nvcc` on `PATH`.
+See [docs/install.md](docs/install.md) for requirements. The CUDA kernels under `python/freetoken/kernel/csrc/jit/` compile on first use with NVRTC and need no CUDA toolkit; building from source, and the ggml kernels, need a CUDA 13 toolkit with `nvcc` on `PATH`.
 
 The ggml kernels are copied from llama.cpp and edited in place. See [docs/ggml-kernels.md](docs/ggml-kernels.md) before changing them.
 

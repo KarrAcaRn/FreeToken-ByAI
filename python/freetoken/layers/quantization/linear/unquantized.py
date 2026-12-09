@@ -1,4 +1,4 @@
-"""bf16 Linear: torch, plus a Triton GEMV for the single-row decode case."""
+"""bf16 Linear: the low-M Triton kernel where it beats cuBLAS on this GPU, else torch; no scheme."""
 
 from __future__ import annotations
 
@@ -7,56 +7,46 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from freetoken.kernel import backend
-
 from ..registry import LayerKind, register_method
 from ..scheme import QuantKind
 from .base import LinearConfig, LinearKernel, LinearMethod
-
-# The GEMV gives each CTA two output rows; below this a layer has too few CTAs to fill the GPU.
-GEMV_MIN_OUT_FEATURES = 512
 
 
 class TorchLinearKernel(LinearKernel):
     name = "torch"
 
     def apply(self, layer: Any, x: torch.Tensor) -> torch.Tensor:
-        return self.linear(x, layer.weight, layer.bias)
-
-    def linear(self, x: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None) -> torch.Tensor:
         # an fp32 activation stream (DeepSeek-V4's compressors) upcasts the bf16 weight on the fly, as the reference does
+        w, b = layer.weight, layer.bias
         if w.dtype != x.dtype:
             w = w.to(x.dtype)
             b = b.to(x.dtype) if b is not None else None
         return F.linear(x, w, b)
 
 
-class TritonGemvLinearKernel(TorchLinearKernel):
-    """torch, except one bf16 row without bias (decode bs=1) reads the weight through a Triton GEMV."""
+class TritonLinearKernel(TorchLinearKernel):
+    """``bf16_linear``: per call, the split-K Triton kernel where its architecture's rule says it beats cuBLAS, else torch."""
 
-    name = "gemv"
-
-    def unusable_reason(self, cfg: LinearConfig) -> str | None:
-        if not torch.cuda.is_available():
-            return "no CUDA device"
-        if backend.is_rocm():
-            return "the GEMV is only measured on NVIDIA GPUs"
-        return None
+    name = "triton"
 
     def worth_it(self, cfg: LinearConfig) -> bool:
-        return cfg.out_features >= GEMV_MIN_OUT_FEATURES
+        # NOTE: usable everywhere, so `linear=triton` (aimed at the quantized tables) still builds; bf16_linear runs torch where no rule is timed
+        from freetoken.kernel.triton.bf16_linear import triton_path_enabled
 
-    def linear(self, x: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None) -> torch.Tensor:
-        from freetoken.kernel.triton.bf16_gemv import bf16_gemv, single_row_bf16
+        return torch.cuda.is_available() and triton_path_enabled(torch.cuda.current_device())
 
-        if b is None and x.is_cuda and x.device == w.device and single_row_bf16(x, w):
-            return bf16_gemv(x.reshape(-1), w, x.dtype).reshape(*x.shape[:-1], w.shape[0])
-        return super().linear(x, w, b)
+    def apply(self, layer: Any, x: torch.Tensor) -> torch.Tensor:
+        from freetoken.kernel.triton.bf16_linear import bf16_linear
+
+        if x.dtype != layer.weight.dtype:
+            return super().apply(layer, x)
+        return bf16_linear(x, layer.weight, layer.bias)
 
 
 @register_method(QuantKind.NONE, LayerKind.LINEAR)
 class UnquantizedLinearMethod(LinearMethod):
-    candidates = (TritonGemvLinearKernel, TorchLinearKernel)
+    candidates = (TritonLinearKernel, TorchLinearKernel)
+    split_dims = {"weight": (0, 1)}
 
     def create_weights(self, layer: Any) -> None:
         g = self.cfg

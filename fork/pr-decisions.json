@@ -159,8 +159,8 @@
     "title": "perf(linear): run a single-row bf16 projection as one GEMV",
     "head_sha": "3d06e6c0fa9c",
     "reviewed_at": "2026-10-03",
-    "decision": "reimplemented",
-    "reason": "Worthwhile decode bs=1 bandwidth win. The PR turns on the GEMV for every bf16 linear, including ROCm and narrow layers, has no width heuristic, and leaves the tied LM head on F.linear. Own version gates on NVIDIA and >=512 out features, makes it opt-out with linear.none=torch, requires a row-major weight, uses ValueError checks, and covers the tied head.",
+    "decision": "superseded",
+    "reason": "Worthwhile decode bs=1 bandwidth win. The PR turns on the GEMV for every bf16 linear, including ROCm and narrow layers, has no width heuristic, and leaves the tied LM head on F.linear. Own version gates on NVIDIA and >=512 out features, makes it opt-out with linear.none=torch, requires a row-major weight, uses ValueError checks, and covers the tied head. 2026-12-09: dropped in the upstream sync; upstream #993 runs unquantized bf16 linears on its low-M split-K Triton kernel, equal or faster than our GEMV on the 4090 at one row (17408x5120 212 vs 248 us, 151936x1024 352 vs 387 us).",
     "commits": [
       "8b1e34d"
     ],
@@ -169,7 +169,8 @@
       "Yevhenii <evgeny.kotyrlo@gmail.com>"
     ],
     "summary": "Runs a single-row bf16 projection as one GEMV, a decode bs=1 bandwidth win",
-    "fixup": "NVIDIA-only, >=512 out features, opt-out via linear.none=torch, covers the tied LM head"
+    "fixup": "NVIDIA-only, >=512 out features, opt-out via linear.none=torch, covers the tied LM head",
+    "superseded_by": 993
   },
   "578": {
     "number": 578,
@@ -616,8 +617,8 @@
     "title": "feat(glm5_next): serve GLM-5.3-Flash with tensor parallelism",
     "head_sha": "3045f7832847",
     "reviewed_at": "2026-10-03",
-    "decision": "adopted-with-fixups",
-    "reason": "TP for glm5_next (MLA/DSA heads, KDA heads, MLPs, NVFP4 experts sharded on I); TP=1 paths unchanged, author ran it on 4x A4000. Fixup: the TP test fixture lacked num_key_value_heads, which transformers 5.16 validates. Single-GPU tests pass; TP itself untested here (one GPU).",
+    "decision": "superseded",
+    "reason": "TP for glm5_next (MLA/DSA heads, KDA heads, MLPs, NVFP4 experts sharded on I); TP=1 paths unchanged, author ran it on 4x A4000. Fixup: the TP test fixture lacked num_key_value_heads, which transformers 5.16 validates. Single-GPU tests pass; TP itself untested here (one GPU). 2026-12-09: dropped in the upstream sync; upstream #952 (multi-GPU) serves GLM-5.3 with --tp through its ParallelPlan / split experts.",
     "commits": [
       "865ed79",
       "8d1bb61"
@@ -627,7 +628,8 @@
       "Carlos Alvarado <carlos-alvarado@outlook.com>"
     ],
     "summary": "Adds tensor parallelism for glm5_next (GLM-5.3-Flash); TP=1 paths unchanged",
-    "fixup": "TP test fixture given num_key_value_heads for transformers 5.16"
+    "fixup": "TP test fixture given num_key_value_heads for transformers 5.16",
+    "superseded_by": 952
   },
   "504": {
     "number": 504,
@@ -1861,8 +1863,8 @@
     "title": "feat(bench): pass ft serve options through '--' in bench_decode_moe",
     "head_sha": "ce703a703afd",
     "reviewed_at": "2026-10-04",
-    "decision": "adopted",
-    "reason": "Replaces bench_decode_moe's mirrored server flags with a bare '--' passthrough to ft serve, applying the bench's own defaults only when the passthrough does not set them. Live on the RTX 4090: Qwen3.6-35B-A3B-NVFP4 with `-- --text-model-only --kv-reserve-tokens 32768 --kv-cache-dtype fp8` -> 142.7 tok/s decode, the options reached the server.",
+    "decision": "obsolete",
+    "reason": "Replaces bench_decode_moe's mirrored server flags with a bare '--' passthrough to ft serve, applying the bench's own defaults only when the passthrough does not set them. Live on the RTX 4090: Qwen3.6-35B-A3B-NVFP4 with `-- --text-model-only --kv-reserve-tokens 32768 --kv-cache-dtype fp8` -> 142.7 tok/s decode, the options reached the server. 2026-12-09: upstream deleted bench_decode_moe.py in favour of `ft bench serve` (#974); dropped in the sync.",
     "commits": [
       "7cfd3fb"
     ],
@@ -3982,7 +3984,8 @@
       "20bafae2"
     ],
     "gpu_untested": false,
-    "fixup": "Model KV check joins kv_format_unsupported_reason; offload prefill hook skipped on layer-major chunks (#686) via _start_prefill_call"
+    "fixup": "Model KV check joins kv_format_unsupported_reason; offload prefill hook skipped on layer-major chunks (#686) via _start_prefill_call",
+    "upstream": "closed"
   },
   "940": {
     "number": 940,
@@ -4046,7 +4049,8 @@
     "reason": "Keeps DeepSeek-V4.1 GGUF wo_a as ggml blocks (batched mul_mat, MMQ bf16 out fix). Not judged on its merits: no DeepSeek-V4.1 checkpoint fits this machine (24 GB VRAM, 58 GiB RAM), and the shared mmq.cuh change only matters with one.",
     "summary": "DeepSeek-V4.1 GGUF wo_a kept quantized in decode; model far too large to run here",
     "commits": [],
-    "gpu_untested": false
+    "gpu_untested": false,
+    "upstream": "merged"
   },
   "912": {
     "number": 912,
@@ -4094,7 +4098,8 @@
     ],
     "gpu_untested": false,
     "reason": "Vectorized _ensure_experts_hybrid_kernel (no per-route barrier). Qwen3.6-35B-A3B --moe-strategy hybrid --moe-cache-rate 0.1, bs=1, A/B vs next: greedy output byte-identical on 4 prompts plain and with MTP k=3; decode within noise (68-81 vs 68-77 tok/s): the gain targets multi-request MTP routes, not bs=1.",
-    "summary": "Cheaper hybrid expert-ensure kernel; output byte-identical, bs=1 decode unchanged here"
+    "summary": "Cheaper hybrid expert-ensure kernel; output byte-identical, bs=1 decode unchanged here",
+    "upstream": "merged"
   },
   "905": {
     "number": 905,

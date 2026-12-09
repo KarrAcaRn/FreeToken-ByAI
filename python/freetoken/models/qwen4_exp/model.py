@@ -5,32 +5,28 @@ The residual state is ``R [T, hc_count*hidden]`` end to end: the embedding is re
 its output back, and the top-level mixer collapses them once before ``lm_head``. There is no
 input/post layernorm and no final ``model.norm`` -- the hyper-connection norms are the only ones.
 
-Layer contract: ``forward(R [T, hc*hidden], batch, Rn) -> (R', Rn')`` with an immediate combine::
+Layer contract: ``forward(R [T, hc*hidden], batch, pending) -> (R, (y, s))``. Each combine is
+left to the next mix, which applies it with its own norm (``layer.combine`` applies the last one)::
 
-    R  = R + ple(R, batch)                 # zero-based layer 1 only
-    x, s = attn_hc.mix(R); y = (GDN | QSA)(x); R = attn_hc.combine(R, y, s)
-    x, s = mlp_hc.mix(R);  y = MoE(x);        R = mlp_hc.combine(R, y, s)
-
-Each combine is fused with the hc_norm of the mix that reads its result (``combine_norm``), and
-the mlp side also folds in the MoE shared-expert epilogue. ``Rn`` is that normed residual handed
-across the layer boundary (the last layer feeds ``hyper_connection_mixer``); it is None into a PLE
-layer, whose ``R + ple(R)`` changes the norm input.
+    R  = R + ple(R, batch)                 # zero-based layer 1 only, after the pending combine
+    R, x, s = attn_hc.mix(R, pending);  y = (GDN | QSA)(x)
+    R, x, s = mlp_hc.mix(R, (y, s));    y = MoE(x)
+    return R, (y, s)
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Sequence, Tuple
+from typing import TYPE_CHECKING, List, Tuple
 
 import torch
 from freetoken.core import get_global_ctx
-from freetoken.kernel.triton.moe_shared_gate import shared_gate_mul_add
 from freetoken.layers import BaseOP, OPList, ParallelLMHead, VocabParallelEmbedding
 from freetoken.models.blocks import BaseLLMModel
 from freetoken.utils import nvtx_annotate
 
 from .attention import Qwen4ExpAttention
 from .config import PLE_NGRAM_STATE
-from .hc import GatedResidual, GroupedPlusOneRMSNorm
+from .hc import GatedResidual
 from .moe import Qwen4ExpMoE
 from .ple import PLELayer
 from freetoken.models.blocks import embed_input_ids
@@ -38,6 +34,7 @@ from freetoken.models.qwen3_vl.vision import Qwen3VLVisionModel, QwenVLVisionMix
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
+    from freetoken.models.blocks import FeatureSink
     from freetoken.models.config import ModelConfig
 
 
@@ -95,41 +92,43 @@ class Qwen4ExpDecoderLayer(BaseOP):
         self.ple = (
             PLELayer(config, layer_id, prefix=f"{prefix}.ple") if layer_id in config.qwen4_args.ple_layer_ids else None
         )
-        # the hc_norm that reads this layer's output; underscored so it stays out of the state dict
-        self._next_norm: GroupedPlusOneRMSNorm | None = None
 
     @nvtx_annotate("Layer_{}", layer_id_field="_layer_id")
     def forward(
-        self, hidden: torch.Tensor, batch: Batch, normed: torch.Tensor | None = None
-    ) -> Tuple[torch.Tensor, torch.Tensor | None]:
+        self,
+        hidden: torch.Tensor,
+        batch: Batch,
+        features: FeatureSink | None = None,
+        pending: Tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """Return the residual and this layer's MoE ``(y, s)`` combine, which the next mix applies; ``pending`` is the one of the layer before.
+
+        ``features`` takes this layer's attention mix as the tap of the layer before.
+        """
         if self.ple is not None:
-            assert normed is None, "a PLE layer must norm R + ple(R) itself"
+            if pending is not None:
+                hidden = self.attn_hyper_connection.combine(hidden, *pending)
+                pending = None
             hidden = hidden + self.ple.forward(hidden, batch)
-        attn_hc, mlp_hc = self.attn_hyper_connection, self.mlp_hyper_connection
-        block_input, inject = attn_hc.mix(hidden, normed)
+        hidden, block_input, inject = self.attn_hyper_connection.mix(hidden, pending)
+        if features is not None:
+            features.layer_output(self._layer_id - 1, block_input)
         if self._is_linear:
             block_output = self.linear_attn.forward(block_input)
         else:
             block_output = self.self_attn.forward(block_input, batch)
-        hidden, normed = attn_hc.combine_norm(hidden, block_output, inject, mlp_hc.hc_norm)
-        block_input, inject = mlp_hc.mix(hidden, normed)
-        routed, shared, gate = self.mlp.forward_parts(block_input)
-        if self._next_norm is None:
-            return mlp_hc.combine(hidden, shared_gate_mul_add(routed, shared, gate), inject), None
-        return mlp_hc.combine_norm(hidden, routed, inject, self._next_norm, shared, gate)
+        hidden, block_input, inject = self.mlp_hyper_connection.mix(hidden, (block_output, inject))
+        return hidden, (self.mlp.forward_parts(block_input), inject)
 
-
-def link_next_norms(layers: Sequence[Qwen4ExpDecoderLayer], final_norm: GroupedPlusOneRMSNorm) -> None:
-    """Point each layer at the hc_norm that reads its output, or None when a PLE layer comes next."""
-    for layer, nxt in zip(layers, layers[1:]):
-        layer._next_norm = None if nxt.ple is not None else nxt.attn_hyper_connection.hc_norm
-    if layers:
-        layers[-1]._next_norm = final_norm
+    def combine(self, hidden: torch.Tensor, pending: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        """Apply the MoE combine that ``forward`` returns."""
+        return self.mlp_hyper_connection.combine(hidden, *pending)
 
 
 class Qwen4ExpModel(BaseOP):
     def __init__(self, config: ModelConfig, *, prefix: str = "model") -> None:
         self.hc_count = config.qwen4_args.hc_count
+        self.tap_via_attn_mix = config.qwen4_args.dflash_tap_via_attn_mix
         self.embed_tokens = VocabParallelEmbedding(
             num_embeddings=config.vocab_size,
             embedding_dim=config.hidden_size,
@@ -143,7 +142,6 @@ class Qwen4ExpModel(BaseOP):
             ]
         )
         self.hyper_connection_mixer = GatedResidual(config, use_combine=False, prefix=f"{prefix}.hyper_connection_mixer")
-        link_next_norms(self.layers.op_list, self.hyper_connection_mixer.hc_norm)
         # plain tuple (not an OP child), so it never shows up in the state dict
         self._ple = tuple(layer.ple for layer in self.layers.op_list if layer.ple is not None)
 
@@ -164,10 +162,17 @@ class Qwen4ExpModel(BaseOP):
                 ple.start_prefetch(batch, meta)
         features = batch.features
         wanted = features.wanted_layers if features is not None else ()
-        normed = None
-        for i, layer in enumerate(self.layers.op_list):
-            hidden, normed = layer.forward(hidden, batch, normed)
+        layers = self.layers.op_list
+        if self.tap_via_attn_mix:
+            assert len(layers) - 1 not in wanted, "the last layer has no next layer to tap"
+        pending = None
+        for i, layer in enumerate(layers):
+            if self.tap_via_attn_mix:
+                hidden, pending = layer.forward(hidden, batch, features if i - 1 in wanted else None, pending)
+                continue
+            hidden, pending = layer.forward(hidden, batch, None, pending)
             if i in wanted:
+                hidden, pending = layer.combine(hidden, pending), None
                 features.layer_output(i, hidden, num_streams=self.hc_count)
         if meta is not None and meta.is_verify:
             # the commit rolls the context by the accepted rows only
@@ -177,9 +182,11 @@ class Qwen4ExpModel(BaseOP):
             # prefetch sees the un-rolled window
             commit_ngram_context(meta, getattr(batch, "fla_metadata", None))
         if features is not None:
+            if pending is not None:
+                hidden, pending = layers[-1].combine(hidden, pending), None
             # a draft reads the residual streams before the final mix
             features.final_hidden(hidden)
-        return self.hyper_connection_mixer.mix(hidden, normed)[0]
+        return self.hyper_connection_mixer.mix(hidden, pending)[1]
 
     def forward_layer_major(self, chunk_batches: List[Batch]) -> torch.Tensor:
         """Run decoder layers outermost, retaining the normal chunk order within each layer."""
@@ -192,7 +199,7 @@ class Qwen4ExpModel(BaseOP):
             for child in chunk_batches:
                 ctx._batch = child
                 hidden.append(embed_input_ids(self.embed_tokens, child.input_ids, child).repeat(1, self.hc_count))
-            normed = [None] * len(chunk_batches)
+            pending = [None] * len(chunk_batches)
             # the disk PLE table stages the whole request once; each chunk reads its slice of it
             offsets = [0]
             for child in chunk_batches[:-1]:
@@ -206,10 +213,10 @@ class Qwen4ExpModel(BaseOP):
                         if read_from is not None:
                             read_from(offsets[index])
                     _copy_layer_major_track_state(ctx.linear_state_pool, layer, child)
-                    hidden[index], normed[index] = layer.forward(hidden[index], child, normed[index])
+                    hidden[index], pending[index] = layer.forward(hidden[index], child, None, pending[index])
                     if layer.ple is not None:
                         commit_ngram_context(child.ple_meta, child.fla_metadata)
-            return self.hyper_connection_mixer.mix(hidden[-1], normed[-1])[0]
+            return self.hyper_connection_mixer.mix(hidden[-1], pending[-1])[1]
         finally:
             ctx._batch = full_batch
             for ple in self._ple:
@@ -338,5 +345,4 @@ __all__ = [
     "Qwen4ExpForConditionalGeneration",
     "Qwen4ExpModel",
     "build_linear_mixer",
-    "link_next_norms",
 ]
