@@ -17,8 +17,7 @@ class KVFormat:
     scale_dtype: torch.dtype | None = None  # logical scale type; None means no scale tensor
     scale_store_dtype: torch.dtype | None = None  # dtype of the scale tensor
     scale_group: int = ROW  # channels per scale
-    pack: int = 1  # logical elements per element-tensor entry
-    row_group: int = 0  # channels per e4m3 scale byte stored in the row after its elements; 0 = none
+    elem_bits: int | None = None  # bits per element when it is not elem_dtype's size (packed sub-byte elements)
 
     def __post_init__(self) -> None:
         if (self.elem_dtype is None) != (self.elem_store_dtype is None):
@@ -39,15 +38,10 @@ class KVFormat:
         """Elements of the element tensor per row."""
         if self.elem_dtype is None:
             return head_dim
-        group = max(self.pack, self.row_group)
-        if head_dim % group:
-            raise ValueError(f"{self.name} needs head_dim divisible by {group}, got {head_dim}")
-        row_bytes = head_dim * self.elem_dtype.itemsize // self.pack
-        if self.row_group:
-            row_bytes += head_dim // self.row_group
-        if row_bytes % self.elem_store_dtype.itemsize:
+        row_bits = head_dim * (self.elem_bits or 8 * self.elem_dtype.itemsize)
+        if row_bits % (8 * self.elem_store_dtype.itemsize):
             raise ValueError(f"{self.name} cannot store a {head_dim}-wide row")
-        return row_bytes // self.elem_store_dtype.itemsize
+        return row_bits // (8 * self.elem_store_dtype.itemsize)
 
     def scale_dim(self, head_dim: int) -> int:
         """Scales per row."""
@@ -60,11 +54,13 @@ class KVFormat:
         return head_dim // self.scale_group
 
     def row_bytes(self, head_dim: int, compute_dtype: torch.dtype, segments: int = 1) -> int:
-        """Bytes of one K or V row split into ``segments`` separately scaled parts, its scales included."""
+        """Bytes of one K or V row split into ``segments`` separately scaled parts, its scales included; group scales
+        already cover every part."""
         elem_bytes = self.elem_dim(head_dim) * self.elem_tensor_dtype(compute_dtype).itemsize
         if self.scale_dtype is None:
             return elem_bytes
-        return elem_bytes + segments * self.scale_dim(head_dim) * self.scale_store_dtype.itemsize
+        scales = segments if self.scale_group == ROW else self.scale_dim(head_dim)
+        return elem_bytes + scales * self.scale_store_dtype.itemsize
 
 
 NONE = KVFormat("none", elem_dtype=None, elem_store_dtype=None)
@@ -82,15 +78,15 @@ INT8_PER_TOKEN_HEAD = KVFormat(
     scale_dtype=torch.float32,
     scale_store_dtype=torch.float32,
 )
-# two e2m1 codes per byte (even channel low), then one e4m3 scale per 16 channels, then an fp32 row scale
-NVFP4 = KVFormat(
+# e2m1 pairs (even channel in the low nibble) and one e4m3 scale per 16 channels, no global scale: DeepSeek-V4.1's main-KV rounding (kvcache/dsv4/row_format.py FP4_E4M3_B16)
+FP4_E4M3_B16 = KVFormat(
     "nvfp4",
-    elem_dtype=torch.uint8,
+    elem_dtype=torch.float4_e2m1fn_x2,
     elem_store_dtype=torch.uint8,
-    scale_dtype=torch.float32,
-    scale_store_dtype=torch.float32,
-    pack=2,
-    row_group=16,
+    scale_dtype=torch.float8_e4m3fn,
+    scale_store_dtype=torch.uint8,
+    scale_group=16,
+    elem_bits=4,
 )
 
 # DeepSeek-V4 / V4.1 layouts, encoded by their own pools (per-tier formats in kvcache/dsv4/row_format.py); names follow vLLM
@@ -98,12 +94,19 @@ FP8_DS_MLA = KVFormat("fp8_ds_mla", elem_dtype=None, elem_store_dtype=None)
 NVFP4_DS_MLA = KVFormat("nvfp4_ds_mla", elem_dtype=None, elem_store_dtype=None)
 
 KV_FORMATS: dict[str, KVFormat] = {
-    fmt.name: fmt for fmt in (NONE, FP8_PER_TOKEN_HEAD, INT8_PER_TOKEN_HEAD, NVFP4, FP8_DS_MLA, NVFP4_DS_MLA)
+    fmt.name: fmt for fmt in (NONE, FP8_PER_TOKEN_HEAD, INT8_PER_TOKEN_HEAD, FP4_E4M3_B16, FP8_DS_MLA, NVFP4_DS_MLA)
 }
 # what a pool with per-row scale tensors and a reader built on kv_rows.py can declare
 ROW_SCALE_FORMATS = frozenset({NONE.name, FP8_PER_TOKEN_HEAD.name, INT8_PER_TOKEN_HEAD.name})
-# ... plus nvfp4, for the pools and readers that also decode its packed rows
-PACKED_ROW_SCALE_FORMATS = ROW_SCALE_FORMATS | {NVFP4.name}
+# the QSA pool and attend kernel also read the per-16-channel fp4 format
+QSA_KV_FORMATS = ROW_SCALE_FORMATS | {FP4_E4M3_B16.name}
+# ... as do the paged, hybrid-SWA and MLA pools with the triton and dsa readers (kv_tile_nvfp4)
+PACKED_ROW_SCALE_FORMATS = QSA_KV_FORMATS
+
+
+def latent_scale_cols(fmt: KVFormat, latent_dim: int) -> int:
+    """Scales per MLA latent row: one each for ckv and kpe with a per-row format, else the format's own groups."""
+    return 2 if fmt.scale_group == ROW else fmt.scale_dim(latent_dim)
 
 
 # older --kv-cache-dtype spellings, kept for existing launch scripts

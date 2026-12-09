@@ -51,9 +51,10 @@ def two_kinds(tmp_path, monkeypatch):
         return {"cpu_moe_overlap_gbs": 30.0, "pcie_gather_overlap_gbs": 10.0}
 
     monkeypatch.setattr(benchbw, "measure_hybrid_split", measure)
-    engine = SimpleNamespace(model=None, device=torch.device("cpu"),
+    engine = SimpleNamespace(model=None, device=torch.device("cpu"), split_experts=None,
                              cpu_moe_executor=SimpleNamespace(num_threads=6, isa="avx2"))
     engine._profile_layer_rows = lambda: eng.Engine._profile_layer_rows(engine)
+    engine._resolve_hybrid_fetch_local = lambda cache, split: eng.Engine._resolve_hybrid_fetch_local(engine, cache, split)
     config = SimpleNamespace(moe_hybrid_max_fetch=-1, moe_cpu_threads=0, tp_info=SimpleNamespace(size=1))
     return eng, engine, config, benched
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import torch
 import triton
 import triton.language as tl
@@ -13,7 +15,8 @@ from freetoken.kernel.triton.e4m3_compat import (
     f32_to_e4m3,
     round_e4m3,
 )
-from freetoken.kvcache.format import KVFormat
+from freetoken.kernel.triton.fp4_codec import e4m3_codes, fp4_e4m3_scale, fp4_nibble_to_f32, fp4_pack_pairs
+from freetoken.kvcache.format import FP4_E4M3_B16, KVFormat, latent_scale_cols
 
 
 @triton.jit
@@ -41,6 +44,16 @@ def _kv_tile_gfx12_bf16(ptrs, mask, TRANSPOSE: tl.constexpr):
 
 
 @triton.jit
+def _kv_tile_gfx11_f16(ptrs, mask):
+    """E4M3FN codes as fp16 holding ``value / 256``, exact for every finite code; ``kv_row_scale(F16=True)`` restores the 256."""
+    codes = tl.load(ptrs, mask=mask, other=0).to(tl.uint16)
+    bits = ((codes & 0x80) << 8) | ((codes & 0x7F) << 7)
+    # keep the decode in the load layout: Triton otherwise repeats it for every dot-operand replica
+    bits = tl.inline_asm_elementwise("v_mov_b32 $0, $1", "=v,v", [bits], dtype=tl.uint16, is_pure=False, pack=2)
+    return bits.to(tl.float16, bitcast=True)
+
+
+@triton.jit
 def kv_tile(ptrs, mask, FMT: tl.constexpr):
     """One K or V tile in the dtype ``tl.dot`` takes."""
     if FMT == "none":
@@ -54,6 +67,20 @@ def kv_tile(ptrs, mask, FMT: tl.constexpr):
     elif FMT == "int8_per_token_head":
         tile = tl.load(ptrs, mask=mask, other=0).to(tl.bfloat16)
     return tile
+
+
+@triton.jit
+def kv_tile_fp4(rows, scale_rows, mask, D: tl.constexpr):
+    """nvfp4 (FP4_E4M3_B16) rows as a bf16 ``[T, D]`` tile; ``rows`` / ``scale_rows`` are ``[T, 1]`` code / scale row bases."""
+    codes = tl.load(rows + tl.arange(0, D // 2)[None, :], mask=mask[:, None], other=0)
+    values = fp4_nibble_to_f32(tl.interleave(codes & 0xF, codes >> 4))
+    scale_codes = tl.load(scale_rows + tl.arange(0, D // 16)[None, :], mask=mask[:, None], other=0)
+    if e4m3_native_cx():
+        scales = scale_codes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    else:
+        scales = e4m3_u8_to_f32(scale_codes)
+    values = tl.reshape(values, (values.shape[0], D // 16, 16)) * scales[:, :, None]
+    return tl.reshape(values, (values.shape[0], D)).to(tl.bfloat16)
 
 
 @triton.jit
@@ -102,63 +129,30 @@ def kv_tile_staged(ptrs, mask, FMT: tl.constexpr):
 
 
 @triton.jit
-def kv_row_scale(ptrs, mask, FMT: tl.constexpr):
-    """Row scales of a tile; all ones without scales, so the caller's multiply folds away."""
-    if FMT == "none":
+def kv_row_scale(ptrs, mask, FMT: tl.constexpr, F16: tl.constexpr = False):
+    """Row scales of a tile; all ones without row scales, so the caller's multiply folds away. ``F16`` pairs with ``_kv_tile_gfx11_f16``."""
+    if FMT == "none" or FMT == "nvfp4":
         scale = tl.full(mask.shape, 1.0, tl.float32)
     else:
         scale = tl.load(ptrs, mask=mask, other=0.0)
+        if F16:
+            scale = scale * 256.0
     return scale
 
 
 @triton.jit
-def kv_tile_nvfp4(rows, dims, mask, D: tl.constexpr, STAGED: tl.constexpr = False):
-    """An nvfp4 K or V tile in bf16 without its row scale. ``rows`` point at each row's
-    start and broadcast against the channels ``dims``; the D-wide row holds D / 2 code
-    bytes (even channel in the low nibble) and then one e4m3 scale byte per 16 channels."""
+def kv_tile_nvfp4(rows, scale_rows, dims, mask, STAGED: tl.constexpr = False):
+    """An nvfp4 (FP4_E4M3_B16) K or V tile in bf16, gathered per element so either tile orientation works.
+    ``rows`` / ``scale_rows`` are each row's code / scale base and broadcast against the channels ``dims``:
+    code byte dims // 2 holds the pair (even channel in the low nibble), scale byte dims // 16 its e4m3 scale."""
     packed = tl.load(rows + dims // 2, mask=mask, other=0).to(tl.int32)
     codes = tl.where((dims & 1) == 0, packed & 15, packed >> 4)
-    block = tl.load(rows + (D // 2 + dims // 16), mask=mask, other=0)
+    block = tl.load(scale_rows + dims // 16, mask=mask, other=0)
     # e2m1 x e4m3 has at most six significant bits, so the bf16 tile is exact
     x = e2m1_code_f32(codes) * e4m3_u8_to_f32(block)
     if STAGED:
         x = stage_tile(x)
     return x.to(tl.bfloat16)
-
-
-@triton.jit
-def _encode_e2m1(x):
-    # round to nearest, ties to the even code
-    a = tl.abs(x)
-    code = tl.full(x.shape, 0, tl.int32)
-    code = tl.where(a > 0.25, 1, code)
-    code = tl.where(a >= 0.75, 2, code)
-    code = tl.where(a > 1.25, 3, code)
-    code = tl.where(a >= 1.75, 4, code)
-    code = tl.where(a > 2.5, 5, code)
-    code = tl.where(a >= 3.5, 6, code)
-    code = tl.where(a > 5.0, 7, code)
-    return code | tl.where(x < 0, 8, 0)
-
-
-@triton.jit
-def _store_nvfp4_segment(src, stride_src, dst, START: tl.constexpr, WIDTH: tl.constexpr, D: tl.constexpr, BLOCKS: tl.constexpr):
-    """Encode the WIDTH channels ``src[c * stride_src]`` as channels START.. of the D-wide nvfp4 row at ``dst``; returns the segment's row scale."""
-    blocks = tl.arange(0, BLOCKS)
-    dims = blocks[:, None] * 16 + tl.arange(0, 16)[None, :]
-    x = tl.load(src + dims * stride_src, mask=dims < WIDTH, other=0.0).to(tl.float32)
-    amax = tl.max(tl.abs(x), axis=1)
-    # 6 * 448: the largest e2m1 code times the largest e4m3 block scale
-    row_scale = tl.maximum(tl.max(amax, axis=0), 1e-10) / 2688.0
-    block_scale = round_e4m3(tl.minimum(tl.div_rn(amax, 6.0 * row_scale), 448.0))
-    # quantize against the block scale as stored, e4m3 rounding and underflow included
-    denom = tl.where(block_scale > 0, block_scale * row_scale, 1.0)
-    normalized = tl.where(block_scale[:, None] > 0, tl.div_rn(x, denom[:, None]), 0.0)
-    lo, hi = tl.split(_encode_e2m1(normalized).reshape(BLOCKS, 8, 2))
-    byte_dims = blocks[:, None] * 8 + tl.arange(0, 8)[None, :]
-    tl.store(dst + START // 2 + byte_dims, (lo | (hi << 4)).to(tl.uint8), mask=byte_dims < WIDTH // 2)
-    tl.store(dst + D // 2 + START // 16 + blocks, e4m3_f32_to_u8(block_scale), mask=blocks < WIDTH // 16)
-    return row_scale
 
 
 def kv_scale_args(
@@ -178,12 +172,13 @@ def kv_scale_args(
     assert k_scale.dtype == v_scale.dtype == kv_format.scale_store_dtype
     shape = tuple(k_cache.shape[:2]) if shape is None else shape
     assert tuple(k_scale.shape[:2]) == tuple(v_scale.shape[:2]) == shape
-    assert k_scale.stride(1) == v_scale.stride(1) == 1
+    assert k_scale.stride(1) == v_scale.stride(1) == math.prod(k_scale.shape[2:])
     return k_scale, v_scale, k_scale.stride(0), v_scale.stride(0)
 
 
 @triton.jit
-def _encode_row(x, FMT: tl.constexpr):
+def encode_row(x, FMT: tl.constexpr):
+    """One fp32 row -> per-row scaled fp8 / int8 codes and the row scale."""
     amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-10)
     if FMT == "fp8_per_token_head":
         scale = amax / 448.0
@@ -228,8 +223,8 @@ def _kv_store_kernel(
 
     k_row = tl.load(k_src + token * stride_kt + row, mask=mask, other=0.0).to(tl.float32)
     v_row = tl.load(v_src + token * stride_vt + row, mask=mask, other=0.0).to(tl.float32)
-    k_codes, k_scale = _encode_row(k_row, FMT)
-    v_codes, v_scale = _encode_row(v_row, FMT)
+    k_codes, k_scale = encode_row(k_row, FMT)
+    v_codes, v_scale = encode_row(v_row, FMT)
 
     tl.store(k_dst + slot * stride_kd + row, k_codes, mask=mask)
     tl.store(v_dst + slot * stride_vd + row, v_codes, mask=mask)
@@ -238,40 +233,91 @@ def _kv_store_kernel(
 
 
 @triton.jit
-def _kv_store_nvfp4_kernel(
-    k_src, v_src, k_dst, v_dst, k_scale_dst, v_scale_dst, slots,
-    stride_kt, stride_vt, stride_kd, stride_vd, stride_ks, stride_vs,
+def store_fp4_pairs(xe, xo, dst, scale_dst):
+    """Store the even / odd channels ``[groups, 8]`` of 16-channel groups as nvfp4: e4m3 scale codes ``[groups]`` at ``scale_dst``, e2m1 pairs (even channel in the low nibble) at ``dst``."""
+    NG: tl.constexpr = xe.shape[0]
+    amax = tl.maximum(tl.max(tl.abs(xe), axis=1), tl.max(tl.abs(xo), axis=1))
+    s = fp4_e4m3_scale(amax)
+    tl.store(scale_dst + tl.arange(0, NG), e4m3_codes(s))
+    tl.store(dst + tl.arange(0, NG * 8), tl.reshape(fp4_pack_pairs(xe, xo, s), [NG * 8]))
+
+
+@triton.jit
+def _store_fp4_row(src, dst, scale_dst, D: tl.constexpr):
+    NG: tl.constexpr = D // 16
+    offs_h = tl.arange(0, D // 2)
+    xe = tl.reshape(tl.load(src + 2 * offs_h).to(tl.float32), [NG, 8])
+    xo = tl.reshape(tl.load(src + 2 * offs_h + 1).to(tl.float32), [NG, 8])
+    store_fp4_pairs(xe, xo, dst, scale_dst)
+
+
+@triton.jit
+def _kv_store_fp4_kernel(
+    k_src,
+    v_src,
+    k_dst,
+    v_dst,
+    k_scale_dst,
+    v_scale_dst,
+    slots,
+    stride_kt,
+    stride_vt,
+    stride_kd,
+    stride_vd,
+    stride_ks,
+    stride_vs,
     D: tl.constexpr,
-    E: tl.constexpr,
-    BLOCKS: tl.constexpr,
 ):
     token = tl.program_id(0)
     head = tl.program_id(1)
     slot = tl.load(slots + token).to(tl.int64)
-    k_scale = _store_nvfp4_segment(k_src + token * stride_kt + head * D, 1, k_dst + slot * stride_kd + head * E, 0, D, D, BLOCKS)
-    v_scale = _store_nvfp4_segment(v_src + token * stride_vt + head * D, 1, v_dst + slot * stride_vd + head * E, 0, D, D, BLOCKS)
-    tl.store(k_scale_dst + slot * stride_ks + head, k_scale)
-    tl.store(v_scale_dst + slot * stride_vs + head, v_scale)
+    _store_fp4_row(k_src + token * stride_kt + head * D, k_dst + slot * stride_kd + head * (D // 2), k_scale_dst + slot * stride_ks + head * (D // 16), D)
+    _store_fp4_row(v_src + token * stride_vt + head * D, v_dst + slot * stride_vd + head * (D // 2), v_scale_dst + slot * stride_vs + head * (D // 16), D)
 
 
 @triton.jit
-def _latent_store_nvfp4_kernel(
+def _store_fp4_part(src, stride_src, dst, scale_dst, W: tl.constexpr):
+    """``_store_fp4_row`` for W channels at ``src[c * stride_src]`` (any multiple of 16), the same codes and scales."""
+    NG: tl.constexpr = W // 16
+    groups = tl.arange(0, triton.next_power_of_2(NG))
+    pairs = tl.arange(0, 8)
+    channels = groups[:, None] * 16 + 2 * pairs[None, :]
+    live = groups[:, None] < NG
+    xe = tl.load(src + channels * stride_src, mask=live, other=0.0).to(tl.float32)
+    xo = tl.load(src + (channels + 1) * stride_src, mask=live, other=0.0).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(xe), axis=1), tl.max(tl.abs(xo), axis=1))
+    scale = fp4_e4m3_scale(amax)
+    tl.store(scale_dst + groups, e4m3_codes(scale), mask=groups < NG)
+    tl.store(dst + groups[:, None] * 8 + pairs[None, :], fp4_pack_pairs(xe, xo, scale), mask=live)
+
+
+@triton.jit
+def _kv_store_fp4_any_kernel(
+    k_src, v_src, k_dst, v_dst, k_scale_dst, v_scale_dst, slots,
+    stride_kt, stride_vt, stride_kd, stride_vd, stride_ks, stride_vs,
+    D: tl.constexpr,
+):
+    token = tl.program_id(0)
+    head = tl.program_id(1)
+    slot = tl.load(slots + token).to(tl.int64)
+    _store_fp4_part(k_src + token * stride_kt + head * D, 1, k_dst + slot * stride_kd + head * (D // 2), k_scale_dst + slot * stride_ks + head * (D // 16), D)
+    _store_fp4_part(v_src + token * stride_vt + head * D, 1, v_dst + slot * stride_vd + head * (D // 2), v_scale_dst + slot * stride_vs + head * (D // 16), D)
+
+
+@triton.jit
+def _latent_store_fp4_kernel(
     c_src, r_src, dst, scale_dst, slots,
     stride_ct, stride_cd, stride_rt, stride_rd, stride_d, stride_s,
     D_V: tl.constexpr,
     D_R: tl.constexpr,
-    BLOCKS_V: tl.constexpr,
-    BLOCKS_R: tl.constexpr,
 ):
     token = tl.program_id(0)
     slot = tl.load(slots + token).to(tl.int64)
     row = dst + slot * stride_d
-    tl.store(scale_dst + slot * stride_s, _store_nvfp4_segment(c_src + token * stride_ct, stride_cd, row, 0, D_V, D_V + D_R, BLOCKS_V))
+    scales = scale_dst + slot * stride_s
+    _store_fp4_part(c_src + token * stride_ct, stride_cd, row, scales, D_V)
     if D_R > 0:
-        tl.store(
-            scale_dst + slot * stride_s + 1,
-            _store_nvfp4_segment(r_src + token * stride_rt, stride_rd, row, D_V, D_R, D_V + D_R, BLOCKS_R),
-        )
+        _store_fp4_part(r_src + token * stride_rt, stride_rd, row + D_V // 2, scales + D_V // 16, D_R)
 
 
 def store_kv_rows(
@@ -290,20 +336,38 @@ def store_kv_rows(
         return
     _, heads, elem_dim = k_cache.shape
     head_dim = k.shape[1] // heads
-    assert elem_dim == fmt.elem_dim(head_dim), (elem_dim, head_dim, fmt.name)
-    assert k.shape == v.shape == (tokens, heads * head_dim), (k.shape, v.shape, heads, head_dim)
+    assert k.shape == v.shape == (tokens, heads * head_dim) and elem_dim == fmt.elem_dim(head_dim), (k.shape, v.shape, k_cache.shape)
     assert k.stride(1) == v.stride(1) == 1 and k_cache.stride(1) == v_cache.stride(1) == elem_dim
     assert k_cache.dtype == v_cache.dtype == fmt.elem_store_dtype
     assert k_scale.dtype == v_scale.dtype == fmt.scale_store_dtype
     assert k_scale.shape[:2] == k_cache.shape[:2] and v_scale.shape[:2] == v_cache.shape[:2]
-    assert k_scale.stride(1) == v_scale.stride(1) == 1
-    if fmt.name == "nvfp4":
-        _kv_store_nvfp4_kernel[(tokens, heads)](
+    assert k_scale.stride(1) == v_scale.stride(1) == fmt.scale_dim(head_dim)
+    if fmt is FP4_E4M3_B16 and head_dim & (head_dim - 1):
+        # a head_dim like 48 or 192: whole 16-channel groups, but not a power of two
+        _kv_store_fp4_any_kernel[(tokens, heads)](
             k, v, k_cache, v_cache, k_scale, v_scale, out_loc,
             k.stride(0), v.stride(0), k_cache.stride(0), v_cache.stride(0), k_scale.stride(0), v_scale.stride(0),
-            D=head_dim, E=elem_dim, BLOCKS=triton.next_power_of_2(max(head_dim // 16, 1)),
-            # the encoder divides by the scale it stores; a fused multiply-add would round differently
-            num_warps=1, enable_fp_fusion=False,
+            D=head_dim, num_warps=1,
+        )
+        return
+    if fmt is FP4_E4M3_B16:
+        assert head_dim & (head_dim - 1) == 0 and head_dim >= 16, head_dim
+        _kv_store_fp4_kernel[(tokens, heads)](
+            k,
+            v,
+            k_cache,
+            v_cache,
+            k_scale,
+            v_scale,
+            out_loc,
+            k.stride(0),
+            v.stride(0),
+            k_cache.stride(0),
+            v_cache.stride(0),
+            k_scale.stride(0),
+            v_scale.stride(0),
+            D=head_dim,
+            num_warps=1,
         )
         return
     _kv_store_kernel[(tokens, heads)](
@@ -352,14 +416,14 @@ def _latent_store_kernel(
     offs_v = tl.arange(0, BLOCK_V)
     mask_v = offs_v < D_V
     latent = tl.load(c_src + token * stride_ct + offs_v * stride_cd, mask=mask_v, other=0.0).to(tl.float32)
-    codes, scale = _encode_row(latent, FMT)
+    codes, scale = encode_row(latent, FMT)
     tl.store(dst + slot * stride_d + offs_v, codes, mask=mask_v)
     tl.store(scale_dst + slot * stride_s, scale)
     if D_R > 0:
         offs_r = tl.arange(0, BLOCK_R)
         mask_r = offs_r < D_R
         rope = tl.load(r_src + token * stride_rt + offs_r * stride_rd, mask=mask_r, other=0.0).to(tl.float32)
-        codes, scale = _encode_row(rope, FMT)
+        codes, scale = encode_row(rope, FMT)
         tl.store(dst + slot * stride_d + D_V + offs_r, codes, mask=mask_r)
         tl.store(scale_dst + slot * stride_s + 1, scale)
 
@@ -372,21 +436,22 @@ def store_latent_rows(
     rows: torch.Tensor,
     scale: torch.Tensor,
 ) -> None:
-    """Quantize MLA latent rows ``c_kv | k_rope`` into the ``[slots, latent_dim]`` pool, each part with its own scale."""
+    """Quantize MLA latent rows ``c_kv | k_rope`` into the ``[slots, latent_dim]`` pool: a per-row format scales
+    each part on its own (``scale`` ``[slots, 2]``), nvfp4 every 16 channels (``[slots, latent_dim // 16]``)."""
     tokens = c_kv.shape[0]
     if tokens == 0:
         return
     d_v, d_r = c_kv.shape[-1], k_rope.shape[-1]
     assert k_rope.shape[0] == tokens and rows.shape[1] == fmt.elem_dim(d_v + d_r) and rows.stride(1) == 1
     assert rows.dtype == fmt.elem_store_dtype and scale.dtype == fmt.scale_store_dtype
-    assert scale.shape == (rows.shape[0], 2) and scale.stride(1) == 1
-    if fmt.name == "nvfp4":
+    assert scale.shape == (rows.shape[0], latent_scale_cols(fmt, d_v + d_r)) and scale.stride(1) == 1
+    if fmt is FP4_E4M3_B16:
+        # each part is stored as whole 16-channel groups
         assert d_v % 16 == 0 and d_r % 16 == 0, (d_v, d_r)
-        _latent_store_nvfp4_kernel[(tokens,)](
+        _latent_store_fp4_kernel[(tokens,)](
             c_kv, k_rope, rows, scale, out_loc,
             c_kv.stride(0), c_kv.stride(1), k_rope.stride(0), k_rope.stride(1), rows.stride(0), scale.stride(0),
-            D_V=d_v, D_R=d_r, BLOCKS_V=triton.next_power_of_2(max(d_v // 16, 1)), BLOCKS_R=triton.next_power_of_2(max(d_r // 16, 1)),
-            num_warps=1, enable_fp_fusion=False,
+            D_V=d_v, D_R=d_r, num_warps=1,
         )
         return
     _latent_store_kernel[(tokens,)](

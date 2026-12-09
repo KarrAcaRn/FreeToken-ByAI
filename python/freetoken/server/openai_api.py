@@ -36,6 +36,7 @@ from .logprobs import (
     completions_logprobs,
 )
 from .generation import (
+    BACKEND_FAILED,
     DEFAULT_MAX_OUTPUT_TOKENS,
     ChoiceFanOut,
     ContentDelta,
@@ -445,7 +446,7 @@ async def handle_chat_completion(
             generate_full(uid, spec, state, source="/v1/chat/completions"), request, state, uid
         )
     except GenerationError as exc:
-        return create_error_response(str(exc), code=exc.code)
+        return _reply_error_response(str(exc), exc.code)
     if result is None:
         return _client_disconnected_response()
     message: dict[str, Any] = {"role": "assistant", "content": result.content}
@@ -537,7 +538,7 @@ async def stream_chat_completion_chunks(
             # Request failed before producing output — emit an error chunk + [DONE] so the
             # client gets a terminal signal instead of a stalled stream.
             yield _sse(
-                {"error": {"message": str(exc), "type": "invalid_request_error", "code": exc.code}}
+                {"error": {"message": str(exc), "type": _reply_error_type(exc.code), "code": exc.code}}
             )
             break
         if isinstance(ev, ReasoningDelta):
@@ -763,7 +764,7 @@ async def handle_completion(
                             if prompt_index == 0 and index == 0:
                                 first_timings = getattr(ack, "timings", None)
             except GenerationError as exc:
-                return create_error_response(str(exc), code=exc.code)
+                return _reply_error_response(str(exc), exc.code)
             return [
                 {
                     "index": prompt_index * req.n + index,
@@ -890,7 +891,7 @@ async def stream_completion_chunks(
                         done_chunk["timings"] = t
                     yield emit(done_chunk)
     except GenerationError as exc:
-        yield _sse({"error": {"message": str(exc), "type": "invalid_request_error", "code": exc.code}})
+        yield _sse({"error": {"message": str(exc), "type": _reply_error_type(exc.code), "code": exc.code}})
         yield b"data: [DONE]\n\n"
         return
 
@@ -900,6 +901,16 @@ async def stream_completion_chunks(
             final["timings"] = t
         yield _sse(final)
     yield b"data: [DONE]\n\n"
+
+
+def _reply_error_type(code: str | None) -> str:
+    return "server_error" if code == BACKEND_FAILED else "invalid_request_error"
+
+
+def _reply_error_response(message: str, code: str | None) -> JSONResponse:
+    """A failed generation reply: a dead backend is a server fault (500), anything else a bad request."""
+    status = 500 if code == BACKEND_FAILED else 400
+    return create_error_response(message, status_code=status, err_type=_reply_error_type(code), code=code)
 
 
 def create_error_response(

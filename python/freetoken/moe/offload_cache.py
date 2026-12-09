@@ -84,10 +84,15 @@ _BANK_SCHEMAS: dict[str, tuple[str, ...]] = {
     # DeepSeek-V4 FP4: packed e2m1 codes + e8m0 per-32 block scales, no global scale
     # (4 banks). Read by DeepSeek-V4's own DS-FP4 grouped GEMV kernels via pool_bank_views().
     "ds_fp4": ("gate_up_packed", "gate_up_scale", "down_packed", "down_scale"),
+    # OCP MXFP8: fp8-e4m3 weights gate_up [L*E, 2I, H] and down [L*E, H, I], e8m0 codes per 32 inputs of a row
+    "mxfp8": ("gate_up", "gate_up_scale", "down", "down_scale"),
 }
 
-# lives in kernel/aot_models.py: the AOT row table shares it and must stay importable in the torch-only kernel-cache build env, which cannot import freetoken.moe
-from freetoken.kernel.aot_models import fp8_block_scale_pad
+def fp8_block_scale_pad(rows: int, cols: int) -> int:
+    """Trailing scale-bank dim padded so per-expert row bytes are 16B-aligned (fused copy)."""
+    while (rows * cols * 2) % 16:
+        cols += 1
+    return cols
 
 
 # bytes per (expert, layer) as f(hidden, moe_intermediate), from the bank shapes above; keep in sync with _BANK_SCHEMAS
@@ -101,6 +106,7 @@ _BANK_BYTES_PER_EXPERT = {
     "nvfp4": lambda H, I: 2 * I * (H // 2 + H // 16 + 4) + H * (I // 2 + I // 16 + 4),
     "mxfp4": lambda H, I: 2 * I * (H // 2 + H // 32 + 2) + H * (I // 2 + I // 32 + 2),
     "ds_fp4": lambda H, I: 2 * I * (H // 2 + H // 32) + H * (I // 2 + I // 32),
+    "mxfp8": lambda H, I: 2 * I * (H + H // 32) + H * (I + I // 32),
 }
 
 # vLLM's marlin grouped-GEMM hands the full [cache_size] slot cache as its expert
@@ -171,12 +177,17 @@ class OffloadMoeCache:
     # Each layer belongs to one pool: a contiguous slot range with its own LRU scope; pool p owns slots [sum(pool_sizes[:p]), +pool_sizes[p]). Slot ids in slot_for_id are local to the pool. None = one pool for all layers.
     pool_of_layer: list[int] | None = None
     pool_sizes: list[int] | None = None
-    # MoE layers in the order one forward runs them, when that is not 0..num_layers-1 once each (looped models run
-    # some layers several times); the overlap prefill prefetches the next entry. None = ascending, each once.
+    # The MoE layer of each prefill MoE call of one forward, when that is not 0..num_layers-1 once each (a looped
+    # model runs some layers several times). The overlap prefill stages the next call's layer. None = ascending.
     layer_order: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
-        self._prefill_cursor = 0
+        if self.layer_order is not None:
+            self.layer_order = tuple(self.layer_order)
+            assert self.layer_order and all(0 <= l < self.num_layers for l in self.layer_order), self.layer_order
+            # the first call marks a new forward, so its layer runs once
+            assert self.layer_order.count(self.layer_order[0]) == 1, self.layer_order
+        self._prefill_step = 0
         policy_ids = {"lru": 0}
         assert self.cache_policy in policy_ids
         assert self.decode_target in ("gpu", "cpu", "hybrid"), self.decode_target
@@ -198,6 +209,9 @@ class OffloadMoeCache:
         # Attached by the engine for decode_target == "cpu" (CpuMoeExecutor); None
         # for the GPU decode path.
         self.cpu_executor = None
+        # True on a rank whose CPU-assigned routes another rank's pool computes (numa expert placement): it decodes
+        # CPU layers as zero and hybrid layers as their GPU share only, with no executor of its own
+        self.shares_cpu_pool = False
         # MoE layer ids whose decode runs on the CPU executor; the rest use the GPU
         # offload/PCIe path. Set by the engine after construction (empty = all-GPU,
         # all layers = the plain --moe-strategy cpu case).
@@ -215,6 +229,8 @@ class OffloadMoeCache:
         # _pad_bytes[g][k]: zeroed bytes after the last row of every pool and staging buffer of layout g in bank k, for kernels that read past it (16-aligned)
         self._pad_bytes: list[list[int]] = []
         self._raw_banks = False
+        # per bank, the ByteRuns of the GPU shard inside a wider source row (set_bank_sources); None = sources are the slot rows
+        self.source_runs: dict | None = None
         # num_experts floor + nvfp4_marlin slot cap, shared with the runtime-rebuild path.
         self.validate_rebuild(self.cache_size, self.pool_sizes)
         assert not self.prefill_overlap or self.cache_size >= 2 * self.num_experts, (
@@ -472,6 +488,7 @@ class OffloadMoeCache:
         layer_residency: list[str] | None = None,
         layer_tags: list | None = None,
         row_tail_bytes: dict[str, list[int]] | None = None,
+        source_runs: dict | None = None,
     ) -> None:
         """Attach the host (CPU pinned) expert source banks and allocate a GPU slot
         cache per bank, following the format's bank schema.
@@ -489,6 +506,10 @@ class OffloadMoeCache:
         ``layer_tags`` names each layer's quant (see :func:`bank_layouts`); layers of different tags never share a pool.
 
         ``row_tail_bytes`` gives, per bank and layer, how many bytes past the last row the kernel reads; every pool and staging buffer is then followed by that many zero bytes.
+
+        ``source_runs`` (one ``ByteRuns`` per bank) marks sources that hold a wider slice of each
+        expert's intermediate dim than this GPU computes: the slot rows follow ``layout`` and every
+        copy gathers the rows' byte runs out of the wide source rows (``kernel/triton/shard_copy.py``).
         """
         from freetoken.moe.legacy_format import canonical_role
         from freetoken.moe.host_banks import HostResidency
@@ -519,6 +540,14 @@ class OffloadMoeCache:
                 )
         self._unpinned_layers = unpinned
         self.layer_residency = list(residency)
+        self.source_runs = None
+        if source_runs is not None:
+            runs = {canonical_role(name): r for name, r in source_runs.items()}
+            if self.layout is None or self.layer_layouts is not None or row_tail_bytes is not None or self.device.type != "cuda":
+                raise ValueError("expert banks wider than the GPU shard need one expert kernel layout on a CUDA device")
+            if unpinned or self.locked_hybrid or self.prefill_hit_d2d:
+                raise ValueError("expert banks wider than the GPU shard are always pinned and fetched by row; no locked layers or prefill hit-D2D")
+            self.source_runs = {name: runs[canonical_role(name)] for name in self.bank_schema}
         for name in self.bank_schema:
             per_layer = sources[name]
             assert len(per_layer) == self.num_layers, (name, len(per_layer))
@@ -530,13 +559,24 @@ class OffloadMoeCache:
                     spec = self.layer_layouts[layer_id].get(name)
                     if spec is None and source.numel() != 0:
                         raise ValueError(f"layer {layer_id}'s expert kernel reads no {name!r} bank, so it takes a zero-byte placeholder")
-                if spec is not None:
+                if spec is not None and self.source_runs is not None:
+                    r, row = self.source_runs[name], source[0].numel() * source.element_size()
+                    if source.dtype != spec.dtype or r.nbytes != math.prod(spec.shape) * spec.dtype.itemsize or (
+                        not r.zero and r.offset + (r.count - 1) * r.stride + r.length > row
+                    ):
+                        raise ValueError(f"bank {name!r}: {r} does not cut the expert kernel's {tuple(spec.shape)} rows out of {row}-byte source rows")
+                elif spec is not None:
                     if tuple(source.shape[1:]) != tuple(spec.shape) or source.dtype != spec.dtype:
                         raise ValueError(
                             f"bank {name!r} rows are {tuple(source.shape[1:])} {source.dtype} but the expert kernel's layout "
                             f"wants {tuple(spec.shape)} {spec.dtype}; the banks were packed for another kernel"
                         )
             self.bank_sources[name] = list(per_layer)
+        if self.source_runs is not None:  # the slots hold the GPU shard's rows, not the source's
+            sources = {
+                name: [torch.empty((self.num_experts, *self.layout[name].shape), dtype=self.layout[name].dtype, device="meta")] * self.num_layers
+                for name in self.bank_schema
+            }
         keys = bank_layouts(sources, layer_tags)
         unique = list(dict.fromkeys(keys))
         self.layouts = [banks for _, banks in unique]
@@ -581,6 +621,9 @@ class OffloadMoeCache:
         self.banks = [(self.bank_sources[n], self.bank_caches[n]) for n in self.bank_schema]
 
     def _build_copy_plan(self) -> None:
+        if self.source_runs is not None:
+            self._build_shard_copy_plan()
+            return
         self._build_fused_copy_plan()
         if self._copy_fused_ok or self.device.type != "cuda" or not self.banks:
             return
@@ -665,6 +708,53 @@ class OffloadMoeCache:
             self._gather_pool_ptrs.append(ptrs([dst_ptrs[k] + self._pool_offsets[k][p] for k in ids]) if ids else None)
         self._copy_blocks_per_bank = default_blocks_per_bank(self.device)
         self._copy_fused_ok = True
+
+    def _build_shard_copy_plan(self) -> None:
+        """Device descriptors of the narrow-from-wide copy: slot and staging bases, per-layer source bases, the byte runs."""
+        from freetoken.kernel.pinned import device_ptr
+        from freetoken.kernel.triton.shard_copy import copy_word
+
+        self._copy_fused_ok = False
+        dst = [cache.data_ptr() for _, cache in self.banks]
+        src = [[device_ptr(per_layer[layer]) for per_layer, _ in self.banks] for layer in range(self.num_layers)]
+        runs = [self.source_runs[name] for name in self.bank_schema]
+        wide = [per_layer[0][0].numel() * per_layer[0].element_size() for per_layer, _ in self.banks]
+        narrow = self._row_bytes[0]
+        stage = [[d + b * s for d, s in zip(dst, self._stage_bytes)] for b in range(2)]
+        pools = [[d + o[p] for d, o in zip(dst, self._pool_offsets)] for p in range(len(self.pool_sizes))]
+        word = copy_word(
+            *narrow, *wide, *(v for r in runs for v in (r.offset, r.length, r.stride)),
+            *(a for addrs in (*src, *stage, *pools) for a in addrs),
+        )
+
+        def ptrs(values: list[int]) -> torch.Tensor:
+            return torch.tensor(values, dtype=torch.int64, device=self.device)
+
+        self._shard_word = word
+        self._shard_runs = ptrs([v // word for v in narrow] + [v // word for v in wide] + [r.offset // word for r in runs]
+                                + [r.length // word for r in runs] + [r.stride // word for r in runs] + [int(r.zero) for r in runs]).view(6, -1)
+        self._shard_src = [ptrs(addrs) for addrs in src]
+        self._shard_dst_pool = [ptrs(addrs) for addrs in pools]
+        # whole layers (prefill) as one 2D copy per bank: a wide row is exactly count runs of stride bytes
+        E = self.num_experts
+        hosts = [[t.data_ptr() for t in per_layer] for per_layer, _ in self.banks]
+        self._shard_layer_desc = [
+            [
+                torch.tensor([
+                    [stage[b][k], E * narrow[k], 0, 0, E * narrow[k], 1] if r.zero
+                    else [stage[b][k], r.length, hosts[k][layer] + r.offset, r.stride, r.length, E * r.count]
+                    for k, r in enumerate(runs)
+                ], dtype=torch.int64)
+                for layer in range(self.num_layers)
+            ]
+            for b in range(2)
+        ]
+        assert all(r.zero or w == r.count * r.stride for r, w in zip(runs, wide)), (runs, wide)
+
+    def _shard_copy(self, dst: torch.Tensor, layer_id: int, dst_ids: torch.Tensor, src_ids: torch.Tensor, num: torch.Tensor) -> None:
+        from freetoken.kernel.triton.shard_copy import shard_copy
+
+        shard_copy(dst, self._shard_src[layer_id], self._shard_runs, dst_ids, src_ids, num, word=self._shard_word)
 
     def validate_rebuild(self, cache_size: int, pool_sizes: list[int] | None = None) -> None:
         """Pure geometry validation of a rebuild target (no GPU side effects).
@@ -877,50 +967,27 @@ class OffloadMoeCache:
         for tail in self._stage_tails[self.layer_layout[layer_id]][buffer_id]:
             tail.zero_()
 
-    def set_layer_order(self, order) -> None:
-        """Declare the order one forward runs its MoE layers in (None: ascending, each once). The first entry runs once,
-        because its call is what marks a new forward."""
-        if order is not None:
-            order = tuple(int(layer) for layer in order)
-            if not order or not all(0 <= layer < self.num_layers for layer in order):
-                raise ValueError(f"MoE layer order {order} is empty or leaves [0, {self.num_layers})")
-            if order.count(order[0]) != 1:
-                raise ValueError(f"MoE layer order starts with layer {order[0]} and runs it again; its call has to mark a new forward")
-        self.layer_order = order
-        self._prefill_cursor = 0
-
-    def start_prefill_call(self, layer_id: int) -> None:
-        """Every prefill MoE call enters here; the forward's first call restarts the order cursor and the overlap buffers,
-        so a forward that stopped midway (an OOM) leaves nothing behind for the next one."""
-        if layer_id == (self.layer_order[0] if self.layer_order is not None else 0):
+    def prefill_step(self, layer_id: int, begin: bool = True) -> int:
+        """Start a prefill MoE call of ``layer_id`` and return its step in the forward (its index in ``layer_order``,
+        else the layer id); the forward's first call begins the prefill unless ``begin`` is False."""
+        if self.layer_order is None:
+            step = layer_id
+        else:
+            if layer_id == self.layer_order[0]:
+                self._prefill_step = 0
+            step = self._prefill_step
+            assert self.layer_order[step] == layer_id, f"MoE layer {layer_id} ran out of its order at step {step}"
+        if step == 0 and begin:
             self.begin_prefill()
+        return step
 
-    def prefill_step(self, layer_id: int) -> int:
-        """This call's position in the forward: its index in ``layer_order``, else the layer id. Its parity picks the overlap buffer."""
+    def next_prefill_layer(self, step: int) -> int:
+        """The MoE layer of the call after ``step`` (``num_layers`` after the forward's last)."""
         if self.layer_order is None:
-            return layer_id
-        cursor = self._prefill_cursor
-        assert self.layer_order[cursor] == layer_id, f"MoE layer {layer_id} ran out of the declared order at step {cursor}"
-        return cursor
-
-    def next_prefill_layer(self, layer_id: int) -> int:
-        """The MoE layer the forward runs after this call of ``layer_id`` (``num_layers`` after the last)."""
-        if self.layer_order is None:
-            return layer_id + 1
-        cursor = self.prefill_step(layer_id)
-        return self.layer_order[cursor + 1] if cursor + 1 < len(self.layer_order) else self.num_layers
-
-    def _ends_prefill_forward(self, layer_id: int) -> bool:
-        """Whether this released call of ``layer_id`` is the forward's last MoE call; steps the ``layer_order`` cursor, which wraps for the next forward."""
-        if self.layer_order is None:
-            return layer_id == self.num_layers - 1
-        cursor = self.prefill_step(layer_id)
-        last = cursor + 1 == len(self.layer_order)
-        self._prefill_cursor = 0 if last else cursor + 1
-        return last
+            return step + 1
+        return self.layer_order[step + 1] if step + 1 < len(self.layer_order) else self.num_layers
 
     def begin_prefill(self) -> None:
-        self._prefill_cursor = 0
         if not self.prefill_overlap:
             return
         self._prefill_buffer_layer = [None, None]
@@ -944,7 +1011,7 @@ class OffloadMoeCache:
             self.prefill_copy_stream.synchronize()
 
     def prefetch_prefill_layer(self, layer_id: int, step: int | None = None) -> None:
-        """Stage ``layer_id`` in the overlap buffer of the forward's ``step`` (``prefill_step``; the layer id by default)."""
+        """Stage ``layer_id`` in the overlap buffer of ``step`` (``prefill_step``; the layer id by default)."""
         if not self.prefill_overlap or layer_id >= self.num_layers:
             return
         if layer_id < 0:
@@ -962,6 +1029,11 @@ class OffloadMoeCache:
 
         def copy() -> None:
             self._invalidate_prefill_buffer(buffer_id, layer_id)
+            if self.source_runs is not None:
+                from freetoken.kernel.triton.shard_copy import memcpy2d
+
+                memcpy2d(self._shard_layer_desc[buffer_id][layer_id], torch.cuda.current_stream(self.device).cuda_stream)
+                return
             for (per_layer, _), view in zip(self.banks, self.stage_views(layer_id, buffer_id)):
                 view.copy_(per_layer[layer_id], non_blocking=True)
 
@@ -1113,9 +1185,13 @@ class OffloadMoeCache:
             torch.cuda.current_stream(self.device).wait_event(self.prefill_ready_events[buffer_id])
         return self.stage_views(layer_id, buffer_id)
 
-    def release_prefill_layer(self, layer_id: int) -> None:
-        step = self.prefill_step(layer_id)
-        if self._ends_prefill_forward(layer_id):
+    def release_prefill_layer(self, layer_id: int, step: int | None = None) -> None:
+        if step is None:
+            step = layer_id
+        last = step == (len(self.layer_order) if self.layer_order is not None else self.num_layers) - 1
+        if self.layer_order is not None:
+            self._prefill_step = 0 if last else step + 1
+        if last:
             # the staged slots were invalidated and nothing registers them within the forward, so their bytes are free to clear
             for b in range(2):
                 if self._stage_dirty[b]:
@@ -1402,6 +1478,14 @@ class OffloadMoeCache:
         assert self.banks, "set_bank_sources must register the banks first"
         layer_id = self._pending_src_layer
         assert layer_id is not None, "no staged misses (ensure_experts/materialize_layer first)"
+        if self.source_runs is not None:
+            if self._pending_whole_layer:  # materialize: the whole layer into staging buffer 0, row == expert id
+                from freetoken.kernel.triton.shard_copy import memcpy2d
+
+                memcpy2d(self._shard_layer_desc[0][layer_id], torch.cuda.current_stream(self.device).cuda_stream)
+                return
+            self._shard_copy(self._shard_dst_pool[self.pool_of_layer[layer_id]], layer_id, self.evict_slots, self.src_indices, self.num_indices)
+            return
         if self._disk_tier is not None:
             # Fetch this layer's disk-resident misses into their slots, then shrink the
             # miss list to the RAM-resident remainder for the PCIe copy below (the graph

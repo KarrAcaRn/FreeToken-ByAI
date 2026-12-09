@@ -26,6 +26,7 @@ from freetoken.utils import init_logger
 from ..registry import LayerKind, register_method
 from ..scheme import NVFP4_GROUP as GROUP, QuantKind
 from .base import BankSpec, ExpertView, fused_global, fused_piece, gated_epilogue_reason, global_rows, limit_or_inf, MoEConfig, MoEKernel, MoEMethod
+from .shard import COLS, GATE_UP_ROWS, REPLICATE, IntermediateAxis
 
 logger = init_logger(__name__)
 
@@ -39,18 +40,22 @@ class TritonNvfp4MoEKernel(MoEKernel):
 
     name = "triton"
     cpu_format = "nvfp4"
+    shards = True
 
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
-        reason = self._common_reject(cfg, tp_ok=True, cpu_ok=True, plain_silu_only=False)
+        reason = self._common_reject(cfg, tp_ok=False, cpu_ok=True, plain_silu_only=False)
         if reason:
             return reason
-        if cfg.tp_size > 1 and (cfg.intermediate % cfg.tp_size or cfg.local_intermediate % (2 * GROUP)):
-            return f"TP={cfg.tp_size} leaves {cfg.intermediate / cfg.tp_size:g} of the expert intermediate; needs whole {2 * GROUP}-wide blocks"
         reason = gated_epilogue_reason(cfg)
         return f"triton nvfp4 MoE kernel: {reason}" if reason else None
 
+    def bank_axes(self, cfg: MoEConfig) -> dict[str, IntermediateAxis]:
+        return {
+            "gate_up": GATE_UP_ROWS, "gate_up_scale": GATE_UP_ROWS, "gate_up_global": GATE_UP_ROWS,
+            "down": COLS, "down_scale": COLS, "down_global": REPLICATE,
+        }
+
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
-        # rank-local on I, full on H: each rank holds only its block of the intermediate dim
         i, h = cfg.local_intermediate, cfg.hidden
         return {
             "gate_up": BankSpec((2 * i, h // 2), torch.uint8),
@@ -103,6 +108,9 @@ class W4a4Nvfp4MoEKernel(TritonNvfp4MoEKernel):
         from freetoken.kernel import nvfp4_moe
 
         return not backend.is_rocm() and torch.cuda.is_available() and nvfp4_moe.w4a4_available(torch.cuda.current_device())
+
+    def bank_axes(self, cfg: MoEConfig) -> dict[str, IntermediateAxis]:
+        return {**super().bank_axes(cfg), "gate_up_alpha": REPLICATE, "down_alpha": REPLICATE}
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
         return {

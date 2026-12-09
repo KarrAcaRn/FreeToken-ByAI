@@ -32,10 +32,11 @@ docker run --rm -it \
 ```
 
 Inside the container, keep the ROCm-enabled PyTorch and Triton supplied by the
-image, and disable build isolation so they are also used to compile the extensions:
+image, and disable build isolation so they are also used to compile the extensions.
+Without build isolation, install tvm-ffi first; setup.py builds against its headers:
 
 ```bash
-python -m pip install uv
+python -m pip install uv apache-tvm-ffi==0.1.13.post3
 python scripts/rocm_overrides.py > /tmp/rocm-overrides.txt
 uv pip install --python "$(command -v python)" --no-build-isolation \
   --overrides /tmp/rocm-overrides.txt -e .

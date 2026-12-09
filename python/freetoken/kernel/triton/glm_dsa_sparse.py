@@ -29,7 +29,7 @@ import triton
 import triton.language as tl
 
 from freetoken.kernel.triton.kv_rows import kv_row_scale, kv_tile, kv_tile_nvfp4
-from freetoken.kvcache.format import NONE, KVFormat
+from freetoken.kvcache.format import NONE, KVFormat, latent_scale_cols
 
 BLOCK_H = 16
 BLOCK_T = 32
@@ -94,7 +94,7 @@ def _glm_dsa_sparse_kernel(
         kv_base = pool_ptr + idxs[:, None].to(KV_OFFSET_DTYPE) * stride_pn
         scale_base = scale_ptr + idxs * stride_ps
         if KV_FMT == "nvfp4":
-            kv_v = kv_tile_nvfp4(kv_base, offs_v[None, :], valid[:, None], D_V + D_R, False)
+            kv_v = kv_tile_nvfp4(kv_base, scale_base[:, None], offs_v[None, :], valid[:, None])
         else:
             kv_v = kv_tile(kv_base + offs_v[None, :] * stride_pd, valid[:, None], KV_FMT).to(tl.float32)
         scale_v = kv_row_scale(scale_base, valid, KV_FMT)
@@ -102,7 +102,7 @@ def _glm_dsa_sparse_kernel(
         scores = tl.dot(q_v, tl.trans(kv_v)) * scale_v[None, :]
         if HAS_ROPE:
             if KV_FMT == "nvfp4":
-                kv_r = kv_tile_nvfp4(kv_base, D_V + offs_r[None, :], valid[:, None], D_V + D_R, False)
+                kv_r = kv_tile_nvfp4(kv_base, scale_base[:, None], D_V + offs_r[None, :], valid[:, None])
             else:
                 kv_r = kv_tile(kv_base + (D_V + offs_r[None, :]) * stride_pd, valid[:, None], KV_FMT).to(tl.float32)
             scores += tl.dot(q_r, tl.trans(kv_r)) * kv_row_scale(scale_base + 1, valid, KV_FMT)[None, :]
@@ -284,7 +284,7 @@ def _glm_dsa_splitk_kernel(
             kv_base = pool_ptr + idxs[:, None].to(KV_OFFSET_DTYPE) * stride_pn
             scale_base = scale_ptr + idxs * stride_ps
             if KV_FMT == "nvfp4":
-                kv_v = kv_tile_nvfp4(kv_base, offs_v[None, :], valid[:, None], D_V + D_R, False)
+                kv_v = kv_tile_nvfp4(kv_base, scale_base[:, None], offs_v[None, :], valid[:, None])
             else:
                 kv_v = kv_tile(kv_base + offs_v[None, :] * stride_pd, valid[:, None], KV_FMT).to(tl.float32)
             scale_v = kv_row_scale(scale_base, valid, KV_FMT)
@@ -292,7 +292,7 @@ def _glm_dsa_splitk_kernel(
             scores = tl.dot(q_v, tl.trans(kv_v)) * scale_v[None, :]
             if HAS_ROPE:
                 if KV_FMT == "nvfp4":
-                    kv_r = kv_tile_nvfp4(kv_base, D_V + offs_r[None, :], valid[:, None], D_V + D_R, False)
+                    kv_r = kv_tile_nvfp4(kv_base, scale_base[:, None], D_V + offs_r[None, :], valid[:, None])
                 else:
                     kv_r = kv_tile(kv_base + (D_V + offs_r[None, :]) * stride_pd, valid[:, None], KV_FMT).to(tl.float32)
                 scores += tl.dot(q_r, tl.trans(kv_r)) * kv_row_scale(scale_base + 1, valid, KV_FMT)[None, :]
@@ -388,7 +388,7 @@ def glm_dsa_sparse_attn(
     force_splits: int | None = None,     # tests only: 0 = single-program, N = split-k N
     out: torch.Tensor | None = None,     # [b, m, h, d_v] to write into, any strides
     kv_format: KVFormat = NONE,
-    scale: torch.Tensor | None = None,   # [rows, 2] fp32 (ckv, kpe) when the pool is quantized
+    scale: torch.Tensor | None = None,   # [rows, 2] fp32 (ckv, kpe), or nvfp4's [rows, d // 16] e4m3, when the pool is quantized
 ) -> torch.Tensor:
     """Sparse MLA attention over gathered latent rows; returns ``[b, m, h, d_v]``.
 
@@ -409,7 +409,7 @@ def glm_dsa_sparse_attn(
     assert pool_2d.stride(-1) == 1
     if kv_format.quantized:
         assert pool.dtype == kv_format.elem_store_dtype and scale.dtype == kv_format.scale_store_dtype
-        assert scale.shape == (pool_2d.shape[0], 2) and scale.stride(1) == 1
+        assert scale.shape == (pool_2d.shape[0], latent_scale_cols(kv_format, d)) and scale.stride(1) == 1
         scale_arg, stride_ps = scale, scale.stride(0)
     else:
         scale_arg, stride_ps = q, 0

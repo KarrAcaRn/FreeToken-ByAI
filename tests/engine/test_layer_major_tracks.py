@@ -288,13 +288,18 @@ def test_layer_major_calls_offload_begin_once_before_model(monkeypatch):
 
 
 def test_moe_child_does_not_restart_prefill_stream():
-    from freetoken.layers.moe import OffloadMoELayer, _start_prefill_call
+    from freetoken.layers.moe import OffloadMoELayer, _prefill_step
 
     events = []
+
+    def prefill_step(layer, begin=True):
+        if begin and layer == 0:
+            events.append(("begin", layer))
+        return layer
+
     cache = SimpleNamespace(
-        start_prefill_call=lambda layer: events.append(("begin", layer)),
-        prefill_step=lambda layer: layer,
-        next_prefill_layer=lambda layer: layer + 1,
+        prefill_step=prefill_step,
+        next_prefill_layer=lambda step: step + 1,
         prefetch_prefill_layer=lambda layer, step: events.append(("prefetch", layer)),
         wait_prefill_layer=lambda layer, step: (layer,),
     )
@@ -303,12 +308,12 @@ def test_moe_child_does_not_restart_prefill_stream():
     core.get_global_ctx()._batch = SimpleNamespace(skip_begin_prefill=True)
     layer = SimpleNamespace(layer_id=0)
 
-    _start_prefill_call(cache, 0)
-    assert OffloadMoELayer._wait_prefill_overlap(layer, cache) == (0,)
+    step = _prefill_step(cache, 0)
+    assert OffloadMoELayer._wait_prefill_overlap(layer, cache, step) == (0,)
     assert events == [("prefetch", 0), ("prefetch", 1)]
 
     core.get_global_ctx()._batch = SimpleNamespace(skip_begin_prefill=False)
-    _start_prefill_call(cache, 0)
+    _prefill_step(cache, 0)
     assert events[-1] == ("begin", 0)
 
 
@@ -359,9 +364,9 @@ def test_layer_major_model_restores_outer_batch_after_failure(monkeypatch):
     model.embed_tokens = object()
     model.hc_count = 1
     model._ple = ()
-    model.hyper_connection_mixer = SimpleNamespace(mix=lambda hidden, normed: (hidden,))
+    model.hyper_connection_mixer = SimpleNamespace(mix=lambda hidden, pending: (hidden, hidden, None))
     model.layers = SimpleNamespace(op_list=[SimpleNamespace(ple=None, _is_linear=False,
-        forward=lambda hidden, batch, normed: (_ for _ in ()).throw(RuntimeError("layer failed")))])
+        forward=lambda hidden, batch, features, pending: (_ for _ in ()).throw(RuntimeError("layer failed")))])
     monkeypatch.setattr("freetoken.models.qwen4_exp.model.embed_input_ids", lambda *_: torch.ones(1, 2))
 
     with pytest.raises(RuntimeError, match="layer failed"):

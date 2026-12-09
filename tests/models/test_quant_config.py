@@ -46,7 +46,7 @@ from freetoken.models import create_model
 from freetoken.models.gpt_oss.moe import GptOssMoELayer, GptOssOffloadMoELayer
 from freetoken.models.register import checkpoint_quant_config, get_model_spec
 from freetoken.third_party import gguf
-from freetoken.utils.hf import sidecar_quantization_config
+from freetoken.utils.hf import merged_quantization_config
 from freetoken.utils.torch_utils import torch_dtype
 
 MODELS = "/mnt/nvme/models"
@@ -314,8 +314,7 @@ CASES = [
         **{f"model.layers.2.{p}": (FP8B, "dsv4") for p in (
             "attn.wq_a", "attn.wq_b", "attn.wkv", "attn.wo_b", "attn.indexer.wq_b",
             "ffn.shared_experts.w1", "ffn.shared_experts.w2", "ffn.shared_experts.w3")},
-        # the KV compressors and the indexer's scorer ship bf16; the fp8 config has no modules_to_not_convert.
-        # Their kernel (torch, or the GEMV on a CUDA host) depends on the host, so only the Method is checked.
+        # the KV compressors and the indexer's scorer ship bf16; the fp8 config has no modules_to_not_convert
         **{f"model.layers.2.{p}": BF16 for p in (
             "attn.compressor.wkv", "attn.compressor.wgate", "attn.indexer.weights_proj", "attn.indexer.compressor.wkv")},
         "model.head": BF16, "model.layers.2.ffn.experts": (Mxfp4MoEMethod, "triton"),
@@ -506,10 +505,11 @@ def test_every_dialect_names_the_tensors_behind_its_schemes():
     lambda s: None,
     lambda s: s.fp8_tensor_scheme("fp32", per_row=True, input_scale=True),
     lambda s: s.mxfp8_scheme(),
+    lambda s: s.int8_group_scheme(),
     lambda s: s.nvfp4_scheme(input_scale=True),
     lambda s: s.gguf_scheme([gguf.GGMLQuantizationType.Q5_K]),
     lambda s: s.gguf_scheme([gguf.GGMLQuantizationType.NVFP4], scaled=True),
-], ids=["bf16", "fp8_tensor", "mxfp8", "nvfp4", "gguf_q5k", "gguf_nvfp4"])
+], ids=["bf16", "fp8_tensor", "mxfp8", "int8_group", "nvfp4", "gguf_q5k", "gguf_nvfp4"])
 def test_lm_head_keeps_the_requested_rows(make_scheme):
     """Per-row tensors of the kept head are the full head's rows in the requested order, repeated up to a multiple of 128 rows; global scales are copied and ggml's padding rows are zero."""
     from freetoken.layers.base import iter_ops
@@ -623,6 +623,14 @@ def _tensor_info(p: Path, weight_map: dict[str, str]) -> dict[str, dict]:
 
 
 def _expected_kinds(suffixes: set[str], tensors: dict[str, dict], module: str) -> set[QuantKind]:
+    if suffixes and all(x.startswith(("w13_", "w2_")) for x in suffixes):
+        # stacked experts stored per projection (Inkling 2): NVFP4 carries an amax, MXFP8 u8 scale codes
+        if "w13_weight_amax" in suffixes:
+            return {QuantKind.NVFP4}
+        if "w13_weight_scale" not in suffixes:
+            return {QuantKind.NONE}
+        scale = (tensors.get(f"{module}.w13_weight_scale") or {}).get("dtype")
+        return {QuantKind.MXFP8} if scale == "U8" else {QuantKind.NVFP4, QuantKind.MXFP8} if scale is None else {QuantKind.NONE}
     s = suffixes - _META_SUFFIXES
     if not s & {"weight", "weight_packed", "gate_up_proj_blocks"} or not s & _QUANT_SUFFIXES:
         return {QuantKind.NONE}
@@ -651,6 +659,8 @@ def _expected_kinds(suffixes: set[str], tensors: dict[str, dict], module: str) -
                 return {QuantKind.MXFP4}
             if dtype("weight_scale") == "U8":
                 return {QuantKind.MXFP8}
+            if dtype("weight") == "I8":
+                return {QuantKind.INT8_GROUP}
             sh = shape("weight_scale") or []
             return {QuantKind.FP8_BLOCK} if len(sh) == 2 and sh[0] > 1 and sh[1] > 1 else {QuantKind.FP8_TENSOR}
         return {QuantKind.FP8_TENSOR, QuantKind.FP8_BLOCK, QuantKind.MXFP4, QuantKind.MXFP8}
@@ -677,13 +687,16 @@ DIRS = _candidate_dirs()
 @pytest.mark.parametrize("ckpt", DIRS, ids=_label)
 def test_scheme_for_agrees_with_the_stored_tensors(ckpt: Path):
     cfg = json.load(open(ckpt / "config.json"))
-    quant = cfg.get("quantization_config") or (cfg.get("text_config") or {}).get("quantization_config") or {}
+    own = cfg.get("quantization_config") or (cfg.get("text_config") or {}).get("quantization_config")
+    # hf_quant_config.json folds in as the loader folds it
+    merged = merged_quantization_config(own, str(ckpt))
+    if merged is not own:
+        cfg["quantization_config"] = merged
+    quant = merged or {}
     if str(quant.get("quant_method") or "").lower() in _UNSUPPORTED:
         with pytest.raises(NotImplementedError):
             QuantConfig.from_hf(cfg)
         return
-    if not quant:
-        cfg["quantization_config"] = sidecar_quantization_config(str(ckpt))
     try:
         spec = get_model_spec((cfg.get("architectures") or [""])[0])
     except Exception:

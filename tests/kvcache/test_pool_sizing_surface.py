@@ -23,7 +23,7 @@ def _spec(name, attn_type, *, mla=False, index_head_dim=0, sliding_window=None):
 
 
 def _model_config(specs, **attrs):
-    mc = SimpleNamespace(has_swa_attention=False, dsv4_args=None, **attrs)
+    mc = SimpleNamespace(has_swa_attention=False, dsv4_args=None, window_states=(), **attrs)
     mc.kv_cache_group_specs = lambda: specs
     return mc
 
@@ -58,6 +58,7 @@ def _generic_config(num_page_override=None):
         tp_info=SimpleNamespace(size=1), cache_type="radix",
         swa_full_tokens_ratio=1.0, swa_num_pages_override=None,
         num_page_override=num_page_override, max_running_req=4, max_seq_len=1024,
+        ssm_state_dtype=SimpleNamespace(itemsize=4),
     )
 
 
@@ -276,7 +277,7 @@ def test_create_kv_pool_builds_the_right_family():
 
     mc = SimpleNamespace(
         has_swa_attention=False, has_linear_attention=False, dsv4_args=None,
-        num_layers=2, num_kv_heads=1, head_dim=8,
+        num_layers=2, kv_layer_count=2, num_kv_heads=1, head_dim=8, window_states=(),
     )
     mc.kv_cache_group_specs = lambda: (_spec("full", AttnType.FULL),)
     config = SimpleNamespace(
@@ -293,7 +294,7 @@ def test_create_kv_pool_builds_the_right_family():
         dataclasses.replace(_spec("swa", AttnType.SWA, sliding_window=4), layer_ids=(1,)),
     )
     mc2 = SimpleNamespace(
-        has_swa_attention=True, has_linear_attention=False, dsv4_args=None, num_layers=2,
+        has_swa_attention=True, has_linear_attention=False, dsv4_args=None, num_layers=2, kv_layer_count=2, window_states=(),
     )
     mc2.kv_cache_group_specs = lambda: swa_specs
     config2 = SimpleNamespace(

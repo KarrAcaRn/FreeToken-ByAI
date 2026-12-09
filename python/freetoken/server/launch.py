@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from freetoken.distributed import DistributedInfo
-from freetoken.utils import init_logger
+from freetoken.utils import init_logger, limit_torch_threads
 
 if TYPE_CHECKING:
     from .args import ServerArgs
@@ -101,6 +101,8 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
         try:
             scheduler = Scheduler(args)
             scheduler.sync_all_ranks()
+            # every rank has its subscriber now: rank 0 waits for their subscriptions, so ready means the fan-out works
+            scheduler.wait_for_ranks()
         except Exception as exc:  # noqa: BLE001 -- surface the reason, then let it propagate
             # A startup failure (bad config, OOM, corrupt weights) would otherwise reach the
             # parent only as a dead process -> a generic "exited during load". Push the real
@@ -130,6 +132,7 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
             # would otherwise push onto a queue nobody reads for the server's lifetime.
             set_progress_sink(None)
 
+        limit_torch_threads()
         if args.silent_output:
             logging.disable(logging.INFO)
 

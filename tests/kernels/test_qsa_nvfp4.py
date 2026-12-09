@@ -7,7 +7,7 @@ import torch
 
 from freetoken.kernel.triton.kv_rows import store_kv_rows
 from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
-from freetoken.kvcache.format import NVFP4
+from freetoken.kvcache.format import FP4_E4M3_B16 as NVFP4
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="Triton attention needs CUDA"
@@ -33,28 +33,27 @@ def _store(k, v, kv_heads):
     slots = k.shape[0]
     k_rows = torch.zeros((slots, kv_heads, ROW), dtype=torch.uint8, device="cuda")
     v_rows = torch.zeros_like(k_rows)
-    k_scale = torch.zeros((slots, kv_heads, 1), dtype=torch.float32, device="cuda")
+    k_scale = torch.zeros((slots, kv_heads, NVFP4.scale_dim(HEAD_DIM)), dtype=torch.uint8, device="cuda")
     v_scale = torch.zeros_like(k_scale)
     out_loc = torch.arange(slots, dtype=torch.int32, device="cuda")
     store_kv_rows(NVFP4, k, v, out_loc, k_rows, v_rows, k_scale, v_scale)
     return k_rows, v_rows, k_scale, v_scale
 
 
-def _decode(rows: torch.Tensor, row_scale: torch.Tensor):
+def _decode(codes: torch.Tensor, block: torch.Tensor):
     """Decode with torch, independently of the Triton read path under test."""
-    codes, block = rows[..., : HEAD_DIM // 2], rows[..., HEAD_DIM // 2:]
     code = torch.stack(((codes & 15).long(), (codes >> 4).long()), dim=-1).flatten(-2)
     magnitude = torch.tensor(
-        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=rows.device
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=codes.device
     )[code & 7]
     value = torch.where(code < 8, magnitude, -magnitude)
     block = block.view(torch.float8_e4m3fn).to(torch.float32)
-    return (value * block.repeat_interleave(16, dim=-1) * row_scale).to(torch.bfloat16)
+    return (value * block.repeat_interleave(16, dim=-1)).to(torch.bfloat16)
 
 
 @pytest.mark.parametrize(("rows", "kv_heads"), [(1, 1), (16, 2)])
 def test_qsa_nvfp4_matches_its_bf16_decode(rows, kv_heads):
-    """Page-table indirection must address the same packed slot, its block bytes and its row scale."""
+    """Page-table indirection must address the same packed slot and its block scales."""
     torch.manual_seed(19)
     pages, query_heads, slots = 3, 2 * kv_heads, 3 * PAGE
     k = torch.randn(slots, kv_heads * HEAD_DIM, device="cuda", dtype=torch.bfloat16)
@@ -77,7 +76,6 @@ def test_qsa_nvfp4_matches_its_bf16_decode(rows, kv_heads):
         block_table,
         token_to_req,
     )
-    # the kernel applies the row scales after its dots, the reference rounds them into bf16 first
     torch.testing.assert_close(got.float(), want.float(), atol=2e-2, rtol=2e-2)
 
 

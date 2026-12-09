@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
+
     from .config import ModelConfig
 
 
@@ -36,9 +38,10 @@ class ModelSpec:
     encoders: tuple[EncoderSpec, ...] = ()
     # speculative method -> "module:Class" of the family's draft for it
     spec_drafts: tuple[tuple[str, str], ...] = ()
-    # "module:function" building the QuantConfig when the checkpoint's quantization_config does not describe its tensors;
-    # called as function(model_path, hf_config, name_map=, unquantized=)
-    quant_config: str | None = None
+    # validator exported by ``module`` (checked before GPU allocation under --tp > 1); None: the family uses legacy TP
+    validate_parallel: str | None = None
+    # checkpoint subfolder with a tokenizer that loads without trust_remote_code; None: the checkpoint root
+    tokenizer_subfolder: str | None = None
 
 
 # Multimodal wrappers store the text tower under model.language_model.
@@ -108,9 +111,6 @@ _RICURSIVE_PACKED = (("qk_proj", ("q_proj", "k_proj")), ("gate_up_proj", ("gate_
 # language model's rather than under a section of their own.
 _DSV4_PROCESSOR = "freetoken.mm.processors.deepseek_v4:DSV4MMProcessor"
 _DSV4_ENCODERS = (EncoderSpec("vision", "vision_n_layers", ("image",)),)
-
-# Inkling 2 Mini keeps the original checkpoint names (model.llm.*); hf_quant_config.json lists each format's tensors.
-_INKLING2_LOOP_ROOTS = (("model", "model.llm"), ("lm_head", "model.llm.unembed"))
 
 _MODEL_REGISTRY: dict[str, ModelSpec] = {
     "Lfm3ForCausalLM": ModelSpec(
@@ -284,6 +284,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         ),
         mm_processor=_DSV4_PROCESSOR,
         encoders=_DSV4_ENCODERS,
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp deepseek4 GGUF (unsloth DeepSeek-V4-Flash-0731-GGUF and the Vision-Exp
     # release + its deepseek4v mmproj): the same model classes with every tensor in its
@@ -387,6 +388,17 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         encoders=_QWEN_VL_ENCODERS,
         packed_modules_mapping=_QWEN4_EXP_PACKED,
         spec_drafts=_QWEN4_EXP_DRAFTS,
+    ),
+    # Qwen4-35B-A3B (model_type qwen4_moe): the Qwen3.8-Flash-Next architecture at other sizes, with the same tensor names
+    "Qwen4MoeForConditionalGeneration": ModelSpec(
+        "freetoken.models.qwen4_exp",
+        "Qwen4ExpForConditionalGeneration",
+        checkpoint_roots=_QWEN_VL_ROOTS,
+        mm_processor=_QWEN_VL_PROCESSOR,
+        encoders=_QWEN_VL_ENCODERS,
+        packed_modules_mapping=_QWEN4_EXP_PACKED,
+        spec_drafts=_QWEN4_EXP_DRAFTS,
+        tokenizer_subfolder="tokenizer-compat",
     ),
     # llama.cpp qwen4exp GGUF: the same model classes with every tensor in its packed ggml type; the vision tower comes from an mmproj file and runs in bf16
     "Qwen4ExpGGUFForCausalLM": ModelSpec(
@@ -552,12 +564,22 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_GLM5_NEXT_PACKED,
         mm_processor=_GLM5_NEXT_PROCESSOR,
         encoders=_GLM5_NEXT_ENCODERS,
+        validate_parallel="validate_parallel",
     ),
     # Text-only sibling (the text_config's own architectures entry).
     "Glm5NextForCausalLM": ModelSpec(
         "freetoken.models.glm5_next",
         "Glm5NextForCausalLM",
         packed_modules_mapping=_GLM5_NEXT_PACKED,
+        validate_parallel="validate_parallel",
+    ),
+    "Inkling2LoopForConditionalGeneration": ModelSpec(
+        "freetoken.models.inkling2",
+        "Inkling2LoopForConditionalGeneration",
+        checkpoint_roots=(("model", "model.llm"),),
+        mm_processor="freetoken.mm.processors.inkling2:Inkling2MMProcessor",
+        encoders=(EncoderSpec("vision", "vision_config", ("image",)),),
+        spec_drafts=(("dspark", "freetoken.models.inkling2.dspark:Inkling2DSparkDraft"),),
     ),
     # llama.cpp glm5-next GGUF (unsloth GLM-5.3-Flash-GGUF): the same model classes
     # with every tensor in its packed ggml type; a glm5v mmproj adds the vision tower
@@ -573,19 +595,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         # the MLA kv_b ships as two per-head tensors (attn_k_b transposed + attn_v_b), quantized in
         # dynamic quants (unsloth UD); the reader dequantizes and fuses them into the dense module
         unquantized_modules=("*.self_attn.kv_b_proj",),
-    ),
-    # Inkling 2 Mini (model_type inkling2_loop): 24 decoder layers, layers 6-17 run three times with their own
-    # KV and convolution state per pass; relative-bias attention with sinks, short convolutions, block attention
-    # residuals, sigmoid-routed experts (NVFP4 on layers 0-19, MXFP8 on 20-23, served dequantized to bf16); the ViT
-    # tower under model.visual serves image input.
-    "Inkling2LoopForConditionalGeneration": ModelSpec(
-        "freetoken.models.inkling2_loop",
-        "Inkling2LoopForConditionalGeneration",
-        checkpoint_roots=_INKLING2_LOOP_ROOTS,
-        quant_config="freetoken.models.inkling2_loop.config:quant_config",
-        mm_processor="freetoken.mm.processors.inkling2:Inkling2MMProcessor",
-        encoders=(EncoderSpec("vision", "vision_config", ("image",)),),
-        spec_drafts=(("dspark_mtp", "freetoken.models.inkling2_loop.dspark:Inkling2DSparkDraft"),),
+        validate_parallel="validate_gguf_parallel",
     ),
 }
 
@@ -617,12 +627,20 @@ def checkpoint_quant_config(
 
         types = {name: info.ggml_type for name, info in gguf_tensor_index(hf_config.model_path).items()}
         quant = GGUFConfig(types, to_gguf, name_map=name_map, unquantized=spec.unquantized_modules)
-    elif spec.quant_config is not None:
-        build = _load_attr(*spec.quant_config.split(":"))
-        quant = build(model_path, hf_config, name_map=name_map, unquantized=spec.unquantized_modules)
     else:
         quant = QuantConfig.from_hf(hf_config, name_map=name_map, unquantized=spec.unquantized_modules)
     return quant.with_online(QuantKind(online), online_modules) if online else quant
+
+
+def validate_parallel(
+    model_config: ModelConfig, tp: "ParallelGroup", *, model_path: str | None = None
+) -> bool:
+    """Run the family's parallel validator for ``tp``; returns True when the family uses ShardSpec + split experts."""
+    spec = get_model_spec(model_config.architectures[0])
+    if spec.validate_parallel is None:
+        return False
+    _load_attr(spec.module, spec.validate_parallel)(tp, model_config, model_path)
+    return True
 
 
 def get_model_class(model_architecture: str, model_config: ModelConfig):
@@ -631,4 +649,4 @@ def get_model_class(model_architecture: str, model_config: ModelConfig):
     return model_cls(model_config)
 
 
-__all__ = ["ModelSpec", "checkpoint_quant_config", "get_model_spec", "get_model_class"]
+__all__ = ["ModelSpec", "checkpoint_quant_config", "get_model_spec", "get_model_class", "validate_parallel"]

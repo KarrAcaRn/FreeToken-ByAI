@@ -10,8 +10,9 @@ from typing import List, Tuple
 import torch
 from freetoken.mm.config import ENCODER_KINDS, MultimodalConfig
 from freetoken.distributed import DistributedInfo
+from freetoken.engine.config import MAMBA_SSM_CACHE_DTYPES
 from freetoken.scheduler import SchedulerConfig
-from freetoken.utils import init_logger
+from freetoken.utils import float_dtype_name, init_logger
 
 logger = init_logger(__name__)
 
@@ -296,6 +297,16 @@ def parse_args(
 
         return single_gpu_arg(value)
 
+    def _is_qwen4_gguf(model_path: str) -> bool:
+        # Qwen4 and Qwen3.8-Flash GGUFs share the qwen4exp architecture; llama.cpp's converter marks the Qwen4 tokenizer as pre "qwen4"
+        from freetoken.models.gguf.reader import gguf_config_source, load_gguf_metadata
+
+        try:
+            src = gguf_config_source(model_path)
+            return src is not None and load_gguf_metadata(src).get("tokenizer.ggml.pre") == "qwen4"
+        except Exception:
+            return False  # an unreadable file fails later with the loader's own error
+
     def _infer_tool_call_parser(model_path: str) -> str:
         try:
             from freetoken.utils import cached_load_hf_config
@@ -318,8 +329,6 @@ def parse_args(
             return "ricursive"
         if "lfm3" in marker:
             return "qwen3_coder"
-        if "inkling2" in " ".join(candidates[1:]).lower():
-            return "inkling2"
         if "flint" in marker:
             return "glm47"
         if "gpt_oss" in marker or "gpt-oss" in marker or "gptoss" in marker:
@@ -332,10 +341,17 @@ def parse_args(
             return "minimax"
         if "muse_glimmer" in marker or "muse-glimmer" in marker or "museglimmer" in marker:
             return "muse_glimmer"
+        if "inkling2" in marker:
+            return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
+        if _is_qwen4_gguf(model_path):
+            return "qwen4"
+        # Qwen3.8-Flash (qwen4_exp) keeps the Qwen3 think and tool layout, so it must not match the bare "qwen4" below
         if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
             return "qwen3_coder"
+        if "qwen4" in marker:
+            return "qwen4"
         if (
             "qwen3_5" in marker
             or "qwen3.5" in marker
@@ -377,8 +393,6 @@ def parse_args(
             return "ricursive"
         if "lfm3" in marker:
             return "qwen3"
-        if "inkling2" in " ".join(candidates[1:]).lower():
-            return "inkling2"
         if "flint" in marker:
             return "flint"
         # Qwen3 Instruct checkpoints (Instruct-2507, Qwen3-VL-*-Instruct, Qwen3-Coder-*-Instruct)
@@ -392,8 +406,12 @@ def parse_args(
             tag in marker for tag in ("v4", "deepseek_v4", "v3.2", "v32")
         ):
             return "deepseekv32"
+        if _is_qwen4_gguf(model_path):
+            return "qwen4"
         if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
             return "qwen3"
+        if "qwen4" in marker:
+            return "qwen4"
         if "qwen3" in marker or "qwen3.5" in marker or "qwen3_5" in marker:
             return "qwen3"
         if "glm" in marker:
@@ -406,6 +424,8 @@ def parse_args(
             return "minimax"
         if "muse_glimmer" in marker or "muse-glimmer" in marker or "museglimmer" in marker:
             return "muse_glimmer"
+        if "inkling2" in marker:
+            return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
         return None
@@ -422,10 +442,11 @@ def parse_args(
 
     parser.add_argument(
         "--dtype",
-        type=str,
+        type=float_dtype_name,
         default="auto",
         choices=["auto", "float16", "bfloat16", "float32"],
-        help="Data type for model weights and activations. 'auto' will use FP16 for FP32/FP16 models and BF16 for BF16 models.",
+        help="Data type for model weights and activations. 'auto' will use FP16 for FP32/FP16 models and BF16 for BF16 models. "
+        "fp16, bf16 and fp32 are accepted too.",
     )
 
     parser.add_argument(
@@ -753,9 +774,28 @@ def parse_args(
         "attention backends read "
         "them. They need --dtype bfloat16 and no tensor parallelism. An mtp draft stores its KV in the same format. "
         "DeepSeek-V4 stores only fp8_ds_mla and DeepSeek-V4.1 only nvfp4_ds_mla (their own packed fp8 / fp4 layouts, "
-        "named as in vLLM); 'auto' picks them there. 'nvfp4' stores packed e2m1 codes with one e4m3 scale per 16 elements and one fp32 scale "
-        "per token and head (about 0.3x the bf16 bytes) on the triton, qsa_sparse and dsa backends; it needs head_dim "
-        "divisible by 16. 'fp8' is an alias of fp8_per_token_head and 'bf16' of 'auto'.",
+        "named as in vLLM); 'auto' picks them there. 'nvfp4' stores e2m1 values plus one e4m3 scale per 16 channels "
+        "(about 0.28x the bf16 bytes) on the triton, qsa_sparse and dsa backends; it needs head_dim divisible by 16. "
+        "'fp8' is an alias of fp8_per_token_head and 'bf16' of 'auto'.",
+    )
+
+    parser.add_argument(
+        "--indexer-kv-dtype",
+        type=float_dtype_name,
+        default=ServerArgs.indexer_kv_dtype,
+        choices=["auto", "bfloat16", "fp8"],
+        help="Storage dtype of the sparse-attention indexer key cache; 'auto' keeps the compute dtype. bf16 is accepted for bfloat16.",
+    )
+
+    parser.add_argument(
+        "--mamba-ssm-cache-dtype",
+        type=float_dtype_name,
+        default=ServerArgs.mamba_ssm_cache_dtype,
+        choices=MAMBA_SSM_CACHE_DTYPES,
+        help="Storage dtype of the linear-attention (GDN / KDA) recurrent (SSM) state; the conv state stays in --dtype. "
+        "Default: $FREETOKEN_MAMBA_SSM_DTYPE, else float32; the checkpoint's mamba_ssm_dtype is not read. bfloat16 and "
+        "float16 halve the state memory and its decode traffic, at some precision cost on long outputs. fp32, bf16 and fp16 "
+        "are accepted too.",
     )
 
     parser.add_argument(
@@ -940,6 +980,7 @@ def parse_args(
             "qwen",
             "qwen25",
             "qwen3_coder",
+            "qwen4",
             "ricursive",
             "mistral",
             "deepseekv32",
@@ -949,6 +990,7 @@ def parse_args(
             "minimax",
             "minimax_m3",
             "muse_glimmer",
+            "inkling2",
             "gpt_oss",
             "gpt-oss",
         ],
@@ -960,14 +1002,14 @@ def parse_args(
         type=str,
         default="auto",
         choices=[
-            "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "glm",
-            "minimax", "minimax_m3", "muse_glimmer", "gemma4", "flint", "ricursive",
+            "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "qwen4", "glm",
+            "minimax", "minimax_m3", "muse_glimmer", "gemma4", "flint", "ricursive", "inkling2",
         ],
         help=(
             "Reasoning parser that splits chain-of-thought into reasoning_content "
             "for OpenAI responses. 'auto' selects per model family (gpt-oss Harmony, "
-            "<think> for qwen3/glm/minimax, <mm:think> for minimax-m3, ATEM to=self "
-            "channels for muse-glimmer, gemma thought, dsv4); 'off' disables it."
+            "<think> for qwen3/qwen4/glm/minimax, <mm:think> for minimax-m3, ATEM to=self "
+            "channels for muse-glimmer, gemma thought, dsv4, inkling2 message segments); 'off' disables it."
         ),
     )
 
@@ -1262,7 +1304,7 @@ def parse_args(
         help=(
             "Number of CPU worker threads for --moe-strategy cpu/hybrid decode experts. "
             "0 = auto (physical cores minus one for the engine thread and one for the "
-            "GPU handshake coordinator)."
+            "GPU handshake coordinator; fewer under a cgroup CPU quota)."
         ),
     )
 
@@ -1280,7 +1322,7 @@ def parse_args(
             "cannot serve lock head+tail layers from a size estimate instead. Under hybrid, locked layers still decode from GPU slots "
             "(--moe-locked-fetch). Any value, 'auto' included, commits to CPU "
             "decode before the model is built, so the expert format must have a CPU executor "
-            "path (bf16, fp8_block, nvfp4, mxfp4); do not pass it on Linux. Unset = every layer on the "
+            "path (bf16, fp8_block, mxfp8, nvfp4, mxfp4); do not pass it on Linux. Unset = every layer on the "
             "GPU; a boot whose banks exceed a known pin budget stops and asks for this flag."
         ),
     )
@@ -1308,6 +1350,17 @@ def parse_args(
         help=(
             "Skip the startup prefill warmup forwards. The first request at each "
             "new size then pays the Triton compile/load cost mid-request."
+        ),
+    )
+
+    parser.add_argument(
+        "--moe-host-pool",
+        choices=["numa", "rank"],
+        default=ServerArgs.moe_host_pool,
+        help=(
+            "With --tp N where the routed experts split (DeepSeek-V4, GLM-5.3): 'rank' (default) keeps a host bank and "
+            "a CPU pool per GPU, each on its GPU's node; 'numa' keeps one host copy of the expert slices of each NUMA "
+            "node's GPUs, bound to that node and shared by them, and one CPU expert pool per node computing it."
         ),
     )
 
@@ -1400,7 +1453,7 @@ def parse_args(
         default=ServerArgs.speculative_algorithm,
         help=(
             "Speculative decoding with this draft method (mtp: the checkpoint's own MTP layers; dflash: a DFlash 2 draft "
-            "checkpoint from --speculative-draft-model-path). Off by default."
+            "checkpoint from --speculative-draft-model-path; dspark: the checkpoint's own DSpark draft). Off by default."
         ),
     )
 

@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from freetoken.distributed import set_tp_info, try_get_tp_info
-from freetoken.kvcache.format import NVFP4
+from freetoken.kvcache.format import FP4_E4M3_B16 as NVFP4
 from freetoken.kvcache.mha_pool import MHAKVCache
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -22,55 +22,45 @@ def _pool(dim=128, heads=2, slots=96, layer_ids=None):
 
 
 def _reference(x):
-    """``(codes, block scales, row scale)`` of rows ``x`` by plain torch rounding."""
+    """``(codes, e4m3 block scale bytes)`` of rows ``x`` by plain torch rounding."""
     shape = x.shape
     x = x.float().reshape(*shape[:-1], -1, 16)
-    row = x.abs().flatten(-2).amax(-1).clamp_min(1e-10) / 2688.0
-    block = (x.abs().amax(-1) / (6 * row[..., None])).clamp_max(448).to(torch.float8_e4m3fn)
-    denom = block.float() * row[..., None]
-    normalized = torch.where(denom[..., None] > 0, x / denom[..., None], 0)
+    # amax / 6 held in [2^-9, 448], the e4m3 subnormal floor and maximum
+    block = (x.abs().amax(-1) * (1.0 / 6.0)).clamp(2.0 ** -9, 448).to(torch.float8_e4m3fn)
+    normalized = (x / block.float()[..., None]).clamp(-6, 6)
     grid = torch.tensor(_GRID[:8], device=x.device)
     distance = (normalized.abs()[..., None] - grid).abs()
     nearest = distance == distance.amin(-1, keepdim=True)
     codes = torch.arange(8, device=x.device).expand_as(distance)
     # Prefer even codes on ties, independently of the kernel's threshold encoding.
     rank = torch.where(nearest, codes % 2 * 8 + codes, 32)
-    code = rank.argmin(-1) | ((normalized < 0).long() * 8)
+    magnitude = rank.argmin(-1)
+    # a negative value that rounds to zero is stored as +0
+    code = magnitude | ((normalized < 0) & (magnitude > 0)).long() * 8
     code = code.reshape(shape)
     packed = (code[..., ::2] | (code[..., 1::2] << 4)).to(torch.uint8)
-    return packed, block.view(torch.uint8), row
+    return packed, block.view(torch.uint8).flatten(-1)
 
 
-def _split(rows, dim):
-    """The code bytes and the block-scale bytes of packed nvfp4 rows."""
-    return rows[..., : dim // 2], rows[..., dim // 2:]
-
-
-def _decode_rows(rows, row_scale, dim):
-    codes, block = _split(rows, dim)
+def _decode_rows(codes, scales):
     code = torch.stack((codes & 15, codes >> 4), -1).flatten(-2).long()
-    grid = torch.tensor(_GRID, device=rows.device)
-    block = block.view(torch.float8_e4m3fn).float()
-    return grid[code] * block.repeat_interleave(16, -1) * row_scale
+    grid = torch.tensor(_GRID, device=codes.device)
+    return grid[code] * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, -1)
 
 
 def _decode(pool, which, layer=1, dim=128):
     rows = getattr(pool, f"{which}_cache")(layer).flatten(0, 1)
-    return _decode_rows(rows, getattr(pool, f"{which}_scale")(layer), dim)
+    return _decode_rows(rows, getattr(pool, f"{which}_scale")(layer))
 
 
-def _decode_latent(pool, d_v=512, layer=0):
-    rows, scale = pool.latent_rows(layer), pool.latent_scale(layer)
-    full = _decode_rows(rows, 1.0, rows.shape[1] * 16 // 9)
-    return torch.cat([full[:, :d_v] * scale[:, :1], full[:, d_v:] * scale[:, 1:]], 1)
+def _decode_latent(pool, layer=0):
+    return _decode_rows(pool.latent_rows(layer), pool.latent_scale(layer))
 
 
-def _assert_rows(rows, scale, x, dim):
-    packed, block, row = _reference(x)
-    codes, blocks = _split(rows, dim)
-    torch.testing.assert_close(codes, packed)
-    torch.testing.assert_close(blocks, block)
-    torch.testing.assert_close(scale, row)
+def _assert_rows(rows, scale, x):
+    packed, block = _reference(x)
+    torch.testing.assert_close(rows, packed)
+    torch.testing.assert_close(scale, block)
 
 
 @pytest.mark.parametrize("rope", [0, 64])
@@ -95,14 +85,10 @@ def test_latent_scatter_matches_reference_and_preserves_prefix(rope):
 
     def check(sel):
         rows, scale = pool.latent_rows(3)[sel], pool.latent_scale(3)[sel]
-        # each part carries its own row scale; codes and block bytes sit in one row
-        for part, (lo, hi) in enumerate(((0, 512), (512, dim))):
-            if hi == lo:
-                continue
-            packed, block, row = _reference(x[sel_x(sel), lo:hi])
-            torch.testing.assert_close(rows[:, lo // 2:hi // 2], packed)
-            torch.testing.assert_close(rows[:, dim // 2 + lo // 16:dim // 2 + hi // 16], block)
-            torch.testing.assert_close(scale[:, part], row)
+        assert rows.shape[1] == dim // 2 and scale.shape[1] == dim // 16
+        packed, block = _reference(x[sel_x(sel)])
+        torch.testing.assert_close(rows, packed)
+        torch.testing.assert_close(scale, block)
 
     order = {int(s): i for i, s in enumerate(loc.tolist())}
 
@@ -113,7 +99,7 @@ def test_latent_scatter_matches_reference_and_preserves_prefix(rope):
     assert torch.count_nonzero(pool.latent_rows(1)) == 0
     assert torch.isfinite(_decode_latent(pool, layer=3)).all()
     assert pool.k_cache(3).data_ptr() == pool.v_cache(3).data_ptr()
-    # Reused physical slots replace codes and both scales together.
+    # Reused physical slots replace codes and scales together.
     x[4:].mul_(0.125)
     pool.store_kv(x[4:, :512], x[4:, 512:], loc[4:], 3)
     check(loc[4:])
@@ -172,7 +158,7 @@ def test_scatter_matches_independent_reference(dim):
     pool.store_kv(k, v, loc, 1)
     for which, source in (("k", k), ("v", v)):
         rows = getattr(pool, f"{which}_cache")(1).flatten(0, 1)[loc]
-        _assert_rows(rows, getattr(pool, f"{which}_scale")(1)[loc][..., 0], source.reshape(5, 2, dim), dim)
+        _assert_rows(rows, getattr(pool, f"{which}_scale")(1)[loc], source.reshape(5, 2, dim))
         decoded = _decode(pool, which, dim=dim)
         assert torch.isfinite(decoded).all()
         assert torch.count_nonzero(decoded[0]) == 0
@@ -187,11 +173,11 @@ def test_e2m1_grid_and_round_to_even_boundaries():
     pool = _pool(dim=32, slots=192)
     rows = torch.zeros(values.numel(), 2, 32, device="cuda")
     rows[:, :, 0] = values[:, None]
-    rows[:, :, 15] = 6
-    rows[:, :, 31] = 2688  # Forces row_scale=1 and the first block_scale=1.
+    rows[:, :, 15] = 6  # Forces the first block scale to 1.
+    rows[:, :, 31] = 2688  # The largest group a block scale (448) still holds.
     loc = torch.arange(values.numel(), device="cuda", dtype=torch.int32)
     pool.store_kv(rows.flatten(1), rows.flatten(1), loc, 1)
-    _assert_rows(pool.k_cache(1).flatten(0, 1)[loc], pool.k_scale(1)[loc][..., 0], rows, 32)
+    _assert_rows(pool.k_cache(1).flatten(0, 1)[loc], pool.k_scale(1)[loc], rows)
 
 
 @pytest.mark.parametrize("dim", [64, 128, 256, 512])
@@ -251,12 +237,13 @@ def test_pool_budget_rebuild_and_layer_mapping():
     pool = _pool(layer_ids=(1, 3))
     spec = KVCacheGroupSpec(name="full", layer_ids=(1, 3), num_kv_heads=2, head_dim=128, sliding_window=None)
     cfg = SimpleNamespace(dtype=torch.bfloat16, tp_info=SimpleNamespace(size=1))
-    # 64 code bytes + 8 block-scale bytes + one fp32 row scale per (token, head)
-    assert spec_kv_bytes_per_token(spec, cfg, NVFP4) == pool.unit_bytes()[0] == 2 * 2 * 2 * 76
+    # 64 code bytes + 8 block-scale bytes per (token, head)
+    assert spec_kv_bytes_per_token(spec, cfg, NVFP4) == pool.unit_bytes()[0] == 2 * 2 * 2 * 72
     for pages in (32, 8):
         pool.rebuild(pages)
-        assert pool.k_cache(3).shape == (pages, 4, 2, 72)
-        assert pool.unit_bytes()[0] == 608
+        assert pool.k_cache(3).shape == (pages, 4, 2, 64)
+        assert pool.k_scale(3).shape == (pages * 4, 2, 8)
+        assert pool.unit_bytes()[0] == 576
         assert torch.count_nonzero(_decode(pool, "k", 3)) == 0
 
 
@@ -271,7 +258,7 @@ def test_store_cuda_graph_replay_changes_slots():
     k.mul_(2)
     loc.copy_(torch.tensor([4, 9], device="cuda", dtype=torch.int32))
     graph.replay()
-    _assert_rows(pool.k_cache(1).flatten(0, 1)[loc], pool.k_scale(1)[loc][..., 0], k.view(2, 2, 128), 128)
+    _assert_rows(pool.k_cache(1).flatten(0, 1)[loc], pool.k_scale(1)[loc], k.view(2, 2, 128))
 
 
 def test_hybrid_swa_pool_packs_both_groups_and_rebuilds(monkeypatch):
@@ -297,9 +284,9 @@ def test_hybrid_swa_pool_packs_both_groups_and_rebuilds(monkeypatch):
         device=torch.device("cuda"),
         kv_format=NVFP4,
     )
-    assert pool.k_cache(1).shape == (12, 1, 2, 36)
-    assert pool.k_cache(0).shape == (18, 1, 2, 72)
-    assert pool.unit_bytes() == (160, 304)
+    assert pool.k_cache(1).shape == (12, 1, 2, 32)
+    assert pool.k_cache(0).shape == (18, 1, 2, 64)
+    assert pool.unit_bytes() == (144, 288)
 
     full_loc = torch.tensor([4, 9], device="cuda", dtype=torch.int32)
     swa_loc = torch.tensor([2, 7], device="cuda", dtype=torch.int32)
@@ -310,13 +297,13 @@ def test_hybrid_swa_pool_packs_both_groups_and_rebuilds(monkeypatch):
         if cache_loc is None:
             cache_loc = pool.translate_loc_from_full_to_swa(loc)
         cache_loc = cache_loc.long()
-        _assert_rows(pool.k_cache(layer).flatten(0, 1)[cache_loc], pool.k_scale(layer)[cache_loc][..., 0],
-                     rows.view(2, 2, dim), dim)
+        _assert_rows(pool.k_cache(layer).flatten(0, 1)[cache_loc], pool.k_scale(layer)[cache_loc],
+                     rows.view(2, 2, dim))
 
     pool.rebuild(num_full_pages=6, num_swa_tokens=10)
-    assert pool.k_cache(1).shape == (6, 1, 2, 36)
-    assert pool.k_cache(0).shape == (10, 1, 2, 72)
-    assert pool.unit_bytes() == (160, 304)
+    assert pool.k_cache(1).shape == (6, 1, 2, 32)
+    assert pool.k_cache(0).shape == (10, 1, 2, 64)
+    assert pool.unit_bytes() == (144, 288)
     assert pool.swa_available_size() == 9
 
 

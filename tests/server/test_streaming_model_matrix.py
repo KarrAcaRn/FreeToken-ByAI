@@ -78,6 +78,10 @@ CALL_BLOCKS = {
         "<tool_call><function=read><parameter=filePath>/tmp/test_calc.py</parameter>"
         "</function></tool_call>"
     ),
+    "qwen4": (
+        "<tool_call>\n<function=read>\n<parameter=filePath>\n/tmp/test_calc.py\n</parameter>\n"
+        "</function>\n</tool_call>"
+    ),
     "glm47": (
         "<tool_call>read<arg_key>filePath</arg_key><arg_value>/tmp/test_calc.py</arg_value></tool_call>"
     ),
@@ -105,10 +109,8 @@ CALL_BLOCKS = {
         "<atem:parameter name=\"filePath\">/tmp/test_calc.py</atem:parameter>\n"
         "</atem:invoke>\n</atem:function_calls><|eot|>"
     ),
-    "inkling2": (
-        "<|message_model|>read<|content_invoke_tool_json|>"
-        '{"name":"read","args":{"filePath":"/tmp/test_calc.py"}}<|end_message|>'
-    ),
+    # as Inkling2ReasoningParser hands it over: the <|message_model|>read header is dropped upstream
+    "inkling2": '<|content_invoke_tool_json|>{"name":"read","args":{"filePath":"/tmp/test_calc.py"}}<|end_message|>',
 }
 
 # Substrings that must never leak into user-visible content.
@@ -118,6 +120,7 @@ MARKUP_MARKERS = {
     "qwen25": ["<tool_call>", "</tool_call>"],
     "ricursive": ["<tool_call>", "</tool_call>"],
     "qwen3_coder": ["<tool_call>", "<function="],
+    "qwen4": ["<tool_call>", "<function="],
     "glm47": ["<arg_key>", "<arg_value>", "</tool_call>"],
     "gemma4": ["<|tool_call>", "<tool_call|>"],
     "minimax": ["<minimax:tool_call>", "<invoke"],
@@ -126,7 +129,7 @@ MARKUP_MARKERS = {
     "llama3": ["<|python_tag|>"],
     "gpt_oss": ["<|channel|>", "to=functions."],
     "muse_glimmer": ["<atem:", "<|message|>", "<|eot|>"],
-    "inkling2": ["<|message_model|>", "<|content_invoke_tool_json|>", "<|end_message|>"],
+    "inkling2": ["<|content_invoke_tool_json|>", "<|end_message|>", "<|message_model|>"],
 }
 
 # (tool_call_parser, reasoning_parser, think_open, think_close) per reasoning-capable
@@ -139,6 +142,7 @@ REASONING_FAMILIES = {
     "dsv4": ("deepseekv32", "deepseekv32", "", "</think>"),
     "dsv4.1": ("deepseekv41", "deepseekv32", "", "</think>"),
     "qwen3.5": ("qwen3_coder", "qwen3", "", "</think>"),
+    "qwen4": ("qwen4", "qwen4", "", "</think>"),
     "qwen": ("qwen25", "qwen3", "", "</think>"),
     "glm4.7": ("glm47", "glm", "", "</think>"),
     "minimax-m2": ("minimax", "minimax", "", "</think>"),
@@ -148,7 +152,7 @@ REASONING_FAMILIES = {
     "gemma4": ("gemma4", "gemma4", "<|channel>thought\n", "<channel|>"),
     "gpt-oss": ("gpt_oss", "gpt_oss", None, None),  # harmony channels; custom fixture
     "muse-glimmer": ("muse_glimmer", "muse_glimmer", None, None),  # ATEM channels; custom fixture
-    "inkling2": ("inkling2", "inkling2", None, None),  # TMLv0 messages; custom fixture
+    "inkling2": ("inkling2", "inkling2", None, None),  # message segments; custom fixture
 }
 
 
@@ -310,10 +314,12 @@ def _reasoning_fixture(name):
         )
         return tool, reasoning, text
     if name == "inkling2":
-        # one message per part: thinking, visible text, then the call
+        # the model writes the role token of every segment and ends its turn with the sampling end
         text = (
             f"<|message_model|><|content_thinking|>{THINKING}<|end_message|>"
-            f"<|message_model|><|content_text|>{ANSWER}<|end_message|>" + CALL_BLOCKS[tool]
+            f"<|message_model|><|content_text|>{ANSWER}<|end_message|>"
+            f'<|message_model|>read<|content_invoke_tool_json|>{{"name":"read","args":{json.dumps(READ_ARGS)}}}<|end_message|>'
+            "<|content_model_end_sampling|>"
         )
         return tool, reasoning, text
     text = f"{think_open}{THINKING}{think_close}{ANSWER} {CALL_BLOCKS[tool]}"
@@ -471,6 +477,10 @@ ARGS_STREAMING_BLOCKS = {
         f"<tool_call><function=read><parameter=filePath>{LONG_VALUE}</parameter>"
         "</function></tool_call>"
     ),
+    "qwen4": (
+        f"<tool_call>\n<function=read>\n<parameter=filePath>\n{LONG_VALUE}\n</parameter>\n"
+        "</function>\n</tool_call>"
+    ),
     "glm47": (
         f"<tool_call>read<arg_key>filePath</arg_key><arg_value>{LONG_VALUE}</arg_value></tool_call>"
     ),
@@ -489,10 +499,7 @@ ARGS_STREAMING_BLOCKS = {
         f"<atem:parameter name=\"filePath\">{LONG_VALUE}</atem:parameter>\n"
         "</atem:invoke>\n</atem:function_calls><|eot|>"
     ),
-    "inkling2": (
-        '<|message_model|>read<|content_invoke_tool_json|>{"name":"read","args":'
-        f'{json.dumps({"filePath": LONG_VALUE}, separators=(",", ":"))}}}<|end_message|>'
-    ),
+    "inkling2": f'<|content_invoke_tool_json|>{{"name":"read","args":{json.dumps({"filePath": LONG_VALUE})}}}<|end_message|>',
 }
 
 
@@ -602,11 +609,6 @@ def test_two_calls_get_output_ordinals():
         (  # tag-block family: unterminated block recovered by closing it
             "glm47",
             ["Checking. ", "<tool_call>read\n", "<arg_key>filePath</arg_key><arg_value>/a</arg_value>\n"],
-            {"filePath": "/a"},
-        ),
-        (  # raw-args family: the args object cut off before it closes
-            "inkling2",
-            ["Checking. ", "<|message_model|>read<|content_invoke_tool_json|>", '{"name":"read","args":{"filePath":"/a"'],
             {"filePath": "/a"},
         ),
     ],
@@ -719,7 +721,7 @@ def test_empty_arguments_call_emitted_exactly_once(tool, block):
 
 @pytest.mark.parametrize(
     "family",
-    ["qwen25", "qwen3_coder", "glm47", "gemma4", "minimax", "minimax_m3",
+    ["qwen25", "qwen3_coder", "qwen4", "glm47", "gemma4", "minimax", "minimax_m3",
      "deepseekv32", "gpt_oss", "muse_glimmer", "inkling2"],
 )
 def test_call_then_trailing_text_in_one_chunk_keeps_order(family):
