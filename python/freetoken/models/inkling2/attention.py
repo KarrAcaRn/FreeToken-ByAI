@@ -55,6 +55,7 @@ class Inkling2Attention(BaseOP):
         # NOTE: weight.py stacks the rows in this order; k / v bands at multiples of 32 let bf16_qkv_linear take one launch
         sizes = [kv_band, kv_band, qo, self.num_heads * self.d_rel, qo, self.num_heads]
         self.qkv_proj = LinearReplicated(H, sum(sizes), has_bias=False, output_sizes=sizes, prefix=f"{prefix}.qkv_proj")
+        self.qkv_proj.keeps_bf16_weight = True  # bf16_qkv_linear reads it, so online fp8 leaves it as stored
         self.o_proj = LinearReplicated(qo, H, has_bias=False, prefix=f"{prefix}.o_proj")
         # [channels, taps] fp32 indexed by backward lag (lag 0 = the current row)
         self.k_conv = torch.empty(kv, self.taps, dtype=torch.float32)

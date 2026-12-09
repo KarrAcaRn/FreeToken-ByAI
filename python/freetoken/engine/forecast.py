@@ -198,18 +198,14 @@ def _online_fp8_savings(model, only=None) -> Counter[str]:
     """Per category, the bytes --online-quant fp8 frees once its layers finalize: the meta build
     still holds their bf16 weights; at load they become e4m3 plus one fp32 scale per row.
     ``only(weight_name)`` limits it to some weights."""
-    from freetoken.layers.quantization.linear.unquantized import (
-        ONLINE_FP8_MIN_OUT_FEATURES,
-        OnlineFp8LinearKernel,
-    )
+    from freetoken.layers.quantization.linear.unquantized import OnlineFp8LinearKernel
 
     saved: Counter[str] = Counter()
     for path, o in _walk(model):
         method = getattr(o, "quant_method", None)
         w = getattr(o, "weight", None)
         if (isinstance(getattr(method, "kernel", None), OnlineFp8LinearKernel) and isinstance(w, torch.Tensor)
-                and w.dim() == 2 and w.dtype in (torch.bfloat16, torch.float16)
-                and w.shape[0] >= ONLINE_FP8_MIN_OUT_FEATURES):
+                and OnlineFp8LinearKernel.converts(o, w)):
             if only is None or only(f"{path}.weight"):
                 saved[tensor_category(f"{path}.weight")] += w.numel() * (w.element_size() - 1) - w.shape[0] * 4
     return saved

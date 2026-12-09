@@ -46,6 +46,13 @@ class TritonLinearKernel(TorchLinearKernel):
 # Smaller outputs are routers and gate projections (MoE gate, GDN in_proj_ba): cheap to read
 # and precision-sensitive, so the opt-in fp8 kernel leaves them in bf16.
 ONLINE_FP8_MIN_OUT_FEATURES = 1024
+_keep_lm_head_bf16 = False
+
+
+def keep_lm_head_bf16(keep: bool) -> None:
+    """Leave the LM head in bf16 under online fp8: the DSpark draft folds the target's head into its own tables in bf16."""
+    global _keep_lm_head_bf16
+    _keep_lm_head_bf16 = keep
 
 
 class OnlineFp8LinearKernel(TritonLinearKernel):
@@ -61,10 +68,22 @@ class OnlineFp8LinearKernel(TritonLinearKernel):
     def worth_it(self, cfg: LinearConfig) -> bool:
         return False
 
+    @staticmethod
+    def converts(layer: Any, w: torch.Tensor) -> bool:
+        if w.dim() != 2 or w.dtype not in (torch.bfloat16, torch.float16) or w.shape[0] < ONLINE_FP8_MIN_OUT_FEATURES:
+            return False
+        # set by a model whose own kernel reads the weight as bf16
+        if getattr(layer, "keeps_bf16_weight", False):
+            return False
+        if _keep_lm_head_bf16:
+            from freetoken.layers.embedding import ParallelLMHead
+
+            return not isinstance(layer, ParallelLMHead)
+        return True
+
     def finalize(self, layer: Any) -> None:
         w = layer.weight
-        if (w.dim() != 2 or w.dtype not in (torch.bfloat16, torch.float16) or not w.is_cuda
-                or w.shape[0] < ONLINE_FP8_MIN_OUT_FEATURES):
+        if not w.is_cuda or not self.converts(layer, w):
             return
         # row chunks bound the fp32 temporaries (a 248k-vocab lm_head is 5 GB in fp32)
         q = torch.empty(w.shape, dtype=torch.float8_e4m3fn, device=w.device)

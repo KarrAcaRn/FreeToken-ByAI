@@ -169,6 +169,7 @@ def analyze(config, opts: argparse.Namespace) -> InfoReport:
     from freetoken.engine.forecast import forecast_inputs, quant_by_category, suggest_tips, tensor_category
     from freetoken.layers import set_rope_device
     from freetoken.layers.quantization import QuantBackend, set_quant_backend
+    from freetoken.layers.quantization.linear.unquantized import keep_lm_head_bf16
     from freetoken.models import create_model
     from freetoken.utils import torch_dtype
 
@@ -181,6 +182,7 @@ def analyze(config, opts: argparse.Namespace) -> InfoReport:
     # which the reading would otherwise include on top of the context allowance it subtracts.
     gpu = gpu_info(opts, config)
     set_quant_backend(_adjust_ftw_quant_backend(config.model_path, QuantBackend.parse(config.quant_backend)))
+    keep_lm_head_bf16(config.speculative_algorithm == "dspark")
     _adjust_config(config)
     set_rope_device(torch.device("cpu"))
     found = checkpoint_tensors(config.model_path)
