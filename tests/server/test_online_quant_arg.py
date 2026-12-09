@@ -29,8 +29,8 @@ def _quant_backend(argv: list[str]) -> str | None:
         (["--online-quant", "df11"], None),
         (["--quant-backend", "moe.nvfp4=triton"], "moe.nvfp4=triton,linear.none=fp8"),
         (["--quant-backend", "linear.none=torch"], "linear.none=torch"),
-        (["--quant-backend", "linear=gemv"], "linear=gemv"),
-        (["--quant-backend", "linear=gemv", "--online-quant", "fp8"], "linear=gemv,linear.none=fp8"),
+        (["--quant-backend", "linear=triton"], "linear=triton"),
+        (["--quant-backend", "linear=triton", "--online-quant", "fp8"], "linear=triton,linear.none=fp8"),
     ],
 )
 def test_online_fp8_is_the_default(argv, expected):

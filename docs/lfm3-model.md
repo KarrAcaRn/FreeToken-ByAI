@@ -30,8 +30,8 @@ Corrections and additions to the original plan:
   fp32, cast to the activation dtype, then multiply by the raw weight (no +1).
   Likewise, round SiLU before multiplying by the MLP up projection.
 - Normalized K and V must have matching row strides for the shared KV store.
-- Registration also needs the architecture's entry in `kernel/aot_models.py`;
-  the live-registry coverage test found this requirement.
+- Registration used to need an entry in `kernel/aot_models.py`; upstream's NVRTC
+  JIT (#1016) removed that table, so the registry entry is enough now.
 
 Unsupported `conv_bias=True`, convolution widths other than 7, and non-default
 RoPE scaling fail explicitly. Speculative decoding remains rejected by part 2.
